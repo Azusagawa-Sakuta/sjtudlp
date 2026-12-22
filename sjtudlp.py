@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Download authorized SJTU classroom recordings from play-center links.
+"""Download authorized SJTU classroom recordings and their built-in transcripts.
 
 The tool uses the same read-only web APIs as the SJTU resource-management
-frontend and delegates the actual transfer to yt-dlp.  It never stores the
-account JWT or the signed media URLs in the repository.
+frontend: concurrent Range requests for MP4 media and export helpers for the
+platform's built-in AI transcript. It never stores the account JWT or the
+signed media URLs in the repository.
 """
 
 from __future__ import annotations
@@ -29,7 +30,7 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 import requests
 
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 API_BASE = "https://v.sjtu.edu.cn/jy-application-resourcemanage"
 UI_URL = "https://v.sjtu.edu.cn/jy-application-resourcemanage-ui/"
@@ -41,6 +42,9 @@ USER_AGENT = (
 JWT_ENV = "SJTU_JWT"
 DEFAULT_JWT_FILE = Path(".sjtudlp") / "jwt.txt"
 DEFAULT_OUT_DIR = Path("downloads")
+DEFAULT_TRANSCRIPT_OUT_DIR = Path("transcripts")
+TRANSCRIPT_ENDPOINT = "/v1/course/ai/translate/detail"
+TRANSCRIPT_TRANSLATION_FIELDS = ("en", "zh", "es", "fr", "ru", "ra")
 
 # These values are embedded in the public play-center frontend bundle.  They
 # protect the route query from shoulder-surfing, not the video or the account.
@@ -310,16 +314,30 @@ class ResourceClient:
         path: str,
         params: list[tuple[str, str]] | dict[str, str],
         headers: dict[str, str],
+        *,
+        method: str = "GET",
+        json_body: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         with self._api_slots:
             try:
-                response = self._session().get(
-                    API_BASE + path,
-                    params=params,
-                    headers=headers,
-                    timeout=self.timeout,
-                    allow_redirects=False,
-                )
+                if method == "GET":
+                    response = self._session().get(
+                        API_BASE + path,
+                        params=params,
+                        headers=headers,
+                        timeout=self.timeout,
+                        allow_redirects=False,
+                    )
+                elif method == "POST":
+                    response = self._session().post(
+                        API_BASE + path,
+                        headers=headers,
+                        json=json_body,
+                        timeout=self.timeout,
+                        allow_redirects=False,
+                    )
+                else:  # pragma: no cover - internal misuse
+                    raise ValueError(f"unsupported method: {method}")
             except requests.RequestException as exc:
                 raise _TransientApiError(
                     f"网络连接失败（{type(exc).__name__}）"
@@ -383,6 +401,38 @@ class ResourceClient:
             self._pace_api()
             try:
                 return self._request_json_once(path, params, headers)
+            except _TransientApiError as exc:
+                if attempt >= API_MAX_ATTEMPTS:
+                    raise SjtuError(
+                        f"视频服务暂时不可用：{exc.message}（已重试 {attempt} 次）"
+                    ) from exc
+                delay = min(
+                    30.0, API_RETRY_BASE_DELAY * (2 ** (attempt - 1))
+                )
+                if exc.retry_after:
+                    try:
+                        delay = min(30.0, max(0.0, float(exc.retry_after)))
+                    except ValueError:
+                        pass
+                time.sleep(delay)
+        raise AssertionError("unreachable")
+
+    def post_json(self, path: str, json_body: dict[str, Any]) -> dict[str, Any]:
+        """POST a JSON body to a read-style frontend endpoint, with retries."""
+
+        headers = {
+            "Accept": "application/json, text/plain, */*",
+            "Referer": UI_URL,
+            "User-Agent": USER_AGENT,
+            "Content-Type": "application/json;charset=utf-8",
+            "jwt-token": self.jwt,
+        }
+        for attempt in range(1, API_MAX_ATTEMPTS + 1):
+            self._pace_api()
+            try:
+                return self._request_json_once(
+                    path, {}, headers=headers, method="POST", json_body=json_body
+                )
             except _TransientApiError as exc:
                 if attempt >= API_MAX_ATTEMPTS:
                     raise SjtuError(
@@ -483,6 +533,93 @@ class ResourceClient:
             )
         views.sort(key=lambda view: view["viewNum"])
         return views
+
+    def fetch_transcript(
+        self, course_id: int | str, *, use_original: bool = False
+    ) -> dict[str, Any]:
+        """Fetch the built-in AI speech transcript for one recording."""
+
+        numeric_id = _to_int(course_id)
+        body = {
+            "courseId": numeric_id if numeric_id is not None else course_id,
+            "useOriginal": bool(use_original),
+        }
+        payload = self.post_json(TRANSCRIPT_ENDPOINT, body)
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            raise SjtuError(
+                "语音转写响应缺少 data；这条录像可能没有可用的 AI 转写。"
+            )
+        segments, source_list = extract_transcript_segments(data)
+        return {
+            "segments": segments,
+            "source_list": source_list,
+            "use_original": bool(use_original),
+            "available_lists": [
+                key
+                for key in ("afterAssemblyList", "originalList", "beforeAssemblyList")
+                if isinstance(data.get(key), list)
+            ],
+        }
+
+
+def normalize_transcript_segments(entries: Any) -> list[dict[str, Any]]:
+    """Normalize the source-language fields from a translate/detail list."""
+
+    if not isinstance(entries, list):
+        return []
+    segments: list[dict[str, Any]] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        text = entry.get("res")
+        if not isinstance(text, str):
+            text = entry.get("text")
+        if not isinstance(text, str):
+            continue
+        text = text.strip()
+        if not text:
+            continue
+        start_ms = _to_int(entry.get("bg"))
+        end_ms = _to_int(entry.get("ed"))
+        if (
+            start_ms is None
+            or end_ms is None
+            or start_ms < 0
+            or end_ms <= start_ms
+        ):
+            continue
+        item: dict[str, Any] = {
+            "start_ms": start_ms,
+            "end_ms": end_ms,
+            "text": text,
+        }
+        translations: dict[str, str] = {}
+        for language in TRANSCRIPT_TRANSLATION_FIELDS:
+            value = entry.get(language)
+            if isinstance(value, str) and value.strip():
+                translations[language] = value.strip()
+        if translations:
+            item["translations"] = translations
+        segments.append(item)
+    segments.sort(key=lambda item: (item["start_ms"], item["end_ms"]))
+    return segments
+
+
+def extract_transcript_segments(
+    data: dict[str, Any],
+) -> tuple[list[dict[str, Any]], str]:
+    """Pick the grouped source transcript, falling back to the raw sentence list."""
+
+    if not isinstance(data, dict):
+        raise SjtuError("语音转写数据格式不正确。")
+    for key in ("afterAssemblyList", "originalList", "beforeAssemblyList"):
+        segments = normalize_transcript_segments(data.get(key))
+        if segments:
+            return segments, key
+    raise SjtuError(
+        "这条录像没有可用的 AI 语音转写；可能尚未生成，或当前账号看不到转写。"
+    )
 
 
 def _recording_sort_key(record: dict[str, Any]) -> tuple[str, int]:
@@ -635,6 +772,120 @@ def build_output_path(
     label = safe_filename(view_label(view_num), max_length=24)
     filename = f"{stamp}_{course_id}_view{view_num}_{label}.mp4"
     return Path(out_dir) / subject / filename
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    temp_path = path.with_name(path.name + ".tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with temp_path.open("w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+        os.replace(temp_path, path)
+    except OSError as exc:
+        try:
+            temp_path.unlink()
+        except OSError:
+            pass
+        raise SjtuError(
+            f"写入文件失败：{path}（{exc.strerror or type(exc).__name__}）"
+        ) from exc
+
+
+def format_transcript_clock(ms: int) -> str:
+    total_seconds = max(0, int(ms // 1000))
+    hours, remainder = divmod(total_seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+
+def format_transcript_srt_time(ms: int) -> str:
+    value = max(0, int(ms))
+    hours, remainder = divmod(value, 3_600_000)
+    minutes, remainder = divmod(remainder, 60_000)
+    seconds, millis = divmod(remainder, 1000)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d},{millis:03d}"
+
+
+def build_transcript_paths(
+    out_dir: Path, record: dict[str, Any], *, use_original: bool = False
+) -> dict[str, Path]:
+    subject_raw = record.get("subjName") or record.get("courName") or "SJTU课程"
+    subject = safe_filename(str(subject_raw), max_length=60)
+    course_id = _to_int(record.get("id")) or 0
+    start = _parse_datetime(record.get("courBeginTime"))
+    stamp = start.strftime("%Y-%m-%d_%H%M") if start else "unknown-time"
+    suffix = "_transcript_original" if use_original else "_transcript"
+    base = f"{stamp}_{course_id}{suffix}"
+    directory = Path(out_dir) / subject
+    return {
+        "plain": directory / f"{base}.txt",
+        "timed": directory / f"{base}.timed.txt",
+        "srt": directory / f"{base}.srt",
+        "json": directory / f"{base}.json",
+    }
+
+
+def render_transcript_files(
+    record: dict[str, Any], transcript: dict[str, Any], *, use_original: bool
+) -> dict[str, str]:
+    """Build plain, timestamped, SRT, and JSON representations of a transcript."""
+
+    segments = transcript.get("segments") or []
+    if not isinstance(segments, list) or not segments:
+        raise SjtuError("语音转写没有任何可导出的文本段落。")
+    plain = "\n".join(segment["text"] for segment in segments) + "\n"
+
+    subject = str(record.get("subjName") or record.get("courName") or "")
+    start = str(record.get("courBeginTime") or "")
+    timed_lines = [f"{subject} {start}".strip(), ""]
+    for segment in segments:
+        timed_lines.append(
+            f"[{format_transcript_clock(segment['start_ms'])}] {segment['text']}"
+        )
+    timed = "\n".join(timed_lines) + "\n"
+
+    srt_lines: list[str] = []
+    for index, segment in enumerate(segments, start=1):
+        srt_lines.extend(
+            [
+                str(index),
+                f"{format_transcript_srt_time(segment['start_ms'])} --> "
+                f"{format_transcript_srt_time(segment['end_ms'])}",
+                segment["text"],
+                "",
+            ]
+        )
+    srt = "\n".join(srt_lines)
+
+    payload = {
+        "courseId": _to_int(record.get("id")),
+        "subject": subject,
+        "start": record.get("courBeginTime"),
+        "end": record.get("courEndTime"),
+        "source": "v.sjtu.edu.cn built-in AI speech transcript",
+        "endpoint": TRANSCRIPT_ENDPOINT,
+        "useOriginal": bool(use_original),
+        "sourceList": transcript.get("source_list"),
+        "segmentCount": len(segments),
+        "charCount": sum(len(segment["text"]) for segment in segments),
+        "segments": segments,
+    }
+    return {
+        "plain": plain,
+        "timed": timed,
+        "srt": srt,
+        "json": json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+    }
+
+
+def write_transcript_files(
+    out_dir: Path, record: dict[str, Any], transcript: dict[str, Any], *, use_original: bool
+) -> dict[str, Path]:
+    paths = build_transcript_paths(out_dir, record, use_original=use_original)
+    rendered = render_transcript_files(record, transcript, use_original=use_original)
+    for kind in ("plain", "timed", "srt", "json"):
+        _atomic_write_text(paths[kind], rendered[kind])
+    return paths
 
 
 def human_size(num_bytes: int | None) -> str:
@@ -1728,6 +1979,67 @@ def _handle_download(args: argparse.Namespace, client: ResourceClient) -> int:
     return 0
 
 
+def _handle_transcript(args: argparse.Namespace, client: ResourceClient) -> int:
+    share = parse_share_target(args.target)
+    records = client.list_recordings(share.tecl_id)
+    if not records:
+        raise SjtuError(f"教学班 {share.tecl_id} 没有找到录像，无法下载语音转写。")
+    picks = parse_pick_spec(args.pick, len(records))
+    use_original = bool(args.original)
+    failures = 0
+    exports: list[tuple[int, dict[str, Any], dict[str, Path]]] = []
+
+    for pick in picks:
+        record = records[pick - 1]
+        course_id = _to_int(record.get("id"))
+        subject = str(record.get("subjName") or record.get("courName") or "")
+        start = str(record.get("courBeginTime") or "")
+        tag = f"#{pick} courseId={course_id}"
+        if course_id is None:
+            print(f"[失败] {tag}：录像记录缺少有效的 id。", file=sys.stderr)
+            failures += 1
+            continue
+        try:
+            transcript = client.fetch_transcript(
+                course_id, use_original=use_original
+            )
+            paths = write_transcript_files(
+                args.out, record, transcript, use_original=use_original
+            )
+        except SjtuError as exc:
+            print(f"[失败] {tag}：{exc}", file=sys.stderr)
+            failures += 1
+            continue
+        segments = transcript["segments"]
+        chars = sum(len(segment["text"]) for segment in segments)
+        variant = "原始转写（useOriginal=true）" if use_original else "优化后的 AI 转写"
+        print(
+            f"[{tag}] {subject} {start} · {variant} · "
+            f"{len(segments)} 段 / {chars} 字符 -> {paths['plain'].parent}"
+        )
+        exports.append((pick, record, paths))
+
+    if args.combine and exports:
+        chunks: list[str] = []
+        for pick, record, paths in exports:
+            text = paths["plain"].read_text(encoding="utf-8").rstrip()
+            chunks.append(
+                f"========== #{pick} courseId={record.get('id')} "
+                f"{record.get('subjName') or ''} {record.get('courBeginTime') or ''} "
+                "==========\n"
+                f"{text}\n\n"
+            )
+        combined_path = Path(args.out) / "all.txt"
+        _atomic_write_text(combined_path, "".join(chunks))
+        print(f"合并文本：{combined_path}")
+
+    if failures:
+        print(f"本次有 {failures} 项失败。", file=sys.stderr)
+        return 1
+    print("全部完成。")
+    return 0
+
+
 def _positive_int(value: str) -> int:
     try:
         number = int(value)
@@ -1742,7 +2054,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="sjtudlp.py",
         description=(
-            "下载你有权访问的 SJTU v.sjtu.edu.cn 课堂录像。"
+            "下载你有权访问的 SJTU v.sjtu.edu.cn 课堂录像与平台自带 AI 语音转写。"
             "凭据从环境变量 SJTU_JWT 或 .sjtudlp/jwt.txt 读取。"
         ),
     )
@@ -1817,6 +2129,41 @@ def build_parser() -> argparse.ArgumentParser:
         help="JWT 文件路径（默认 .sjtudlp/jwt.txt；环境变量 SJTU_JWT 优先）",
     )
     download_parser.set_defaults(func=_handle_download)
+
+    transcript_parser = subparsers.add_parser(
+        "transcript", help="下载 v.sjtu.edu.cn 平台自带的 AI 语音转写"
+    )
+    transcript_parser.add_argument(
+        "target", help="play-center/play-video 链接，或教学班数字 ID（例如 8333）"
+    )
+    transcript_parser.add_argument(
+        "--pick",
+        required=True,
+        help="要下载转写的录像序号，例如 1、3-5、1,4,7、latest 或 all",
+    )
+    transcript_parser.add_argument(
+        "--original",
+        action="store_true",
+        help="请求未优化的原始转写（useOriginal=true）；默认是优化版（与网页“语音”一致）",
+    )
+    transcript_parser.add_argument(
+        "--out",
+        type=Path,
+        default=DEFAULT_TRANSCRIPT_OUT_DIR,
+        help="输出根目录（默认 transcripts）",
+    )
+    transcript_parser.add_argument(
+        "--combine",
+        action="store_true",
+        help="将本次成功下载的转写按顺序合并到 <out>/all.txt",
+    )
+    transcript_parser.add_argument(
+        "--jwt-file",
+        type=Path,
+        default=DEFAULT_JWT_FILE,
+        help="JWT 文件路径（默认 .sjtudlp/jwt.txt；环境变量 SJTU_JWT 优先）",
+    )
+    transcript_parser.set_defaults(func=_handle_transcript)
     return parser
 
 
