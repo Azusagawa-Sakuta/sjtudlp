@@ -26,12 +26,12 @@ GET /v1/course_vod_urls_new?courseId=<录像 id>
 courseVodViewList[]:
   viewNum=1（教师1）→ https://live.sjtu.edu.cn/.../194520.mp4?key=<签名>
   viewNum=5（PPT）  → https://live.sjtu.edu.cn/.../194520.mp4?key=<签名>
-        │  HTTP Range 探测 / yt-dlp 直接 HTTP 下载
+        │  HTTP Range 探测 / 全局线程池并发下载 Range 分片（yt-dlp 仅回退）
         ▼
 MP4 文件
 ```
 
-对本示例而言，详情接口直接返回的是 MP4 文件 URL（不是 m3u8、不是 DASH 清单，也没有看到 DRM 或分片密钥流程）。因此不需要为这条链路使用浏览器的媒体嗅探、kmedia 私有播放器或复杂解密；`yt-dlp` 的通用 HTTP 下载器即可处理。
+对本示例而言，详情接口直接返回的是 MP4 文件 URL（不是 m3u8、不是 DASH 清单，也没有看到 DRM 或分片密钥流程）。因此不需要为这条链路使用浏览器的媒体嗅探、kmedia 私有播放器或复杂解密；`yt-dlp` 的通用 HTTP 下载器可以直接处理，若服务器支持 Range，还可以把文件切块并发下载。
 
 ## 1. 分享链接的密文是什么
 
@@ -174,7 +174,7 @@ GET /v1/course_vod_urls_new?courseId=<录像 id>
 
 ## 4. 实测结果
 
-验证环境：2026-12-22，Windows，已登录的 Microsoft Edge 会话（仅读取当前页面对应的 `v.sjtu.edu.cn` sessionStorage），Python 3.11，`yt-dlp 2026.12.12`。所有带鉴权的调用只读；直链只读取了 Range 头部/首 1 MiB，**没有下载完整视频**。
+初始验证环境：2026-12-22，Windows，已登录的 Microsoft Edge 会话（仅读取当前页面对应的 `v.sjtu.edu.cn` sessionStorage），Python 3.11，`yt-dlp 2026.12.12`。初始阶段只发 Range 头部/读取首 1 MiB，未下载完整视频；随后用户明确授权做全量下载测试，结果见 4.1。
 
 | 检查 | 结果 |
 | --- | --- |
@@ -192,20 +192,44 @@ GET /v1/course_vod_urls_new?courseId=<录像 id>
 
 补充：2026-12-22 的示例页面上，最新一节课（录播 `291838`）的页面列表序号是 39；最早的 `137179` 是 01。工具编号采用这一时间升序。对 `291838` 的 CLI `--dry-run --view all` 显示了 763.5 MiB（教师1）和 373.2 MiB（PPT）两个独立输出。
 
-## 5. 下载实现选择
+### 4.1 39 个教师视角的全量并发测试
 
-经验上这个直链可以：
+用户明确允许下载示例教学班中的 39 个视频作为测试，并允许保存到 F 盘。2026-12-23 00:08:05–00:27:49（Asia/Shanghai）执行：
 
-- 直接用 `requests`/`curl` 加 `Range` 下载或分段；
-- 或交给 `yt-dlp` 的 generic HTTP 下载器，利用其断点续传、重试和进度显示。
+```powershell
+python sjtudlp.py download "<示例链接>" --pick all --view 1 --jobs 32 --out F:\sjtudlp-downloads
+```
 
-本仓库采用后者，因为当前 URL 是单一 MP4，`yt-dlp` 无需 ffmpeg 即可直接下载，并且能复用成熟的重试/续传/大小检查。实际实现里：
+这里按页面列表的 39 条录像各下载 `viewNum=1`（教师1）主视角，不包含另外 39 个 PPT 视角。下载前把之前留在仓库 `downloads` 的 109,050,880 字节连续 `.part` 前缀复制到 F 盘同一目标路径，程序从 12.3% 处续传。结果：
 
-- 下载请求带正常 `Referer` 和浏览器式 `User-Agent`（CDN 在当前实测中接受）。
-- 每次运行都重新调用详情 API，不缓存带 `key` 的直链。
-- 先发 `Range: bytes=0-0` 的探测请求，确认 HTTP 206/`video/mp4` 并拿到总字节数；不读取响应体。
-- 传给 `yt-dlp` 的 URL 不当日志输出；错误信息会先把带 `key` 的查询值和 JWT 替换成 `<redacted>`。
-- 下载结束后比对文件大小与探测到的总字节数；已存在且大小一致的文件跳过，大小不一致时不擅自覆盖，需用户显式 `--force`。
+| 检查 | 结果 |
+| --- | --- |
+| 进程退出 | 退出码 0；日志含 39 次“完成”、1 次“全部完成”和 0 次“[失败]” |
+| 最终文件 | 39 个 `.mp4`，路径 `F:\sjtudlp-downloads\数学史\`；与重新请求 API 生成的 39 个预期文件名一一对应，无缺无多 |
+| 总字节数 | 33,378,319,754 字节（31.09 GiB），39/39 与随后重新探测到的服务器 `Content-Range` 总长一致 |
+| 残留临时文件 | 测试完成后 `.part`、`.part.state.json`、`.tmp` 均为 0 个 |
+| MP4 结构 | 39/39 以 `ftyp` box 开头；39/39 找到 `moov`/`mvhd`，可解析时长；33 个文件的 `moov` 在尾部，6 个在头部 |
+| 视频时长 | 从 `mvhd` 解析得 2980.8–3308.1 秒（约 49.7–55.1 分钟），与 39 条录像各节时长范围相符 |
+| 耗时/平均吞吐 | 进程约 19 分 44 秒（含前 18 秒元数据/探测）；按 33,378,319,754 字节计约 26.9 MiB/s |
+| 磁盘 | 下载前 F 盘 NTFS 可用约 470 GiB；完成后约 441 GiB 可用，无磁盘不足或写入失败 |
+
+测试过程中发现并修复了两个只在全量并发时暴露的问题：
+
+1. **Windows 预分配耗时**：第一版对每个 `.part` 直接 `truncate(800 MiB)`，在 NTFS 上同步填零，每个文件约需 10–30 秒，且由于 `prepare` 串行，开始下载 32 路前会先卡近 20 分钟。修复为 `FSCTL_SET_SPARSE` + 原生 `SetFilePointerEx/SetEndOfFile` 后，新 800 MiB `.part` 的创建/扩展约 0.016 秒、初始实际分配 0 字节；并发写入完成后才占盘。已下载的 109 MB 前缀与之前写入的状态不受影响并继续复用。
+2. **详情 API 限流**：并发发 16 个详情请求时收到业务 `status=500：请求过于频繁，请稍后再试`。改为 3 路、0.12 秒起间隔的客户端节流并带指数退避；全量运行日志中没有失败分片。下载连接仍为 32 路 Range 并发，不受 API 节流影响。
+
+## 5. 并发下载实现
+
+`yt-dlp` 对单一 HTTP 文件仍是一条连接（`--concurrent-fragments` 只对 DASH/HLS 等分片格式有效），所以 0.2.0 起默认改用内置的 Range 并发下载器，`yt-dlp` 只作为服务器不支持 Range/不返回大小时的顺序回退。实现要点：
+
+- **全局连接池**：`--jobs`（默认 32）是全部录像/视角共享的 Range 请求上限，不是每文件上限。所有文件的待下载分片按文件轮转（round-robin）进入同一个 `ThreadPoolExecutor`，因此多文件之间以及同一文件的分片之间都会并发。
+- **分片**：`--chunk-mib`（默认 8 MiB）决定每个 Range 请求的字节数。先对直链发 `Range: bytes=0-0` 的探测，确认 HTTP 206/`video/mp4`，并记录总大小、ETag、Last-Modified；实际分片请求必须返回匹配起止位置的 206 和正确总长，逐块校验响应头。
+- **可恢复状态**：每个文件写入 `<目标>.mp4.part`，旁边的 `<目标>.mp4.part.state.json` 记录 `size`、ETag、Last-Modified 和已完成字节区间（半开区间、合并后存放）。每完成一个分片先落盘该区间，因此中断、进程失败或个别分片重试耗尽后，下一次相同命令只补未完成区间。旧版 yt-dlp 留下的连续 `.part` 没有状态文件，也按“已完成的前缀”复用；若 `.part` 已经达到完整大小却没有可用状态，则要求显式 `--force`，避免把稀疏空洞误当完整文件。
+- **落盘与 Windows 陷阱**：实测 Windows 上直接 `truncate(800 MiB)` 即使设置了稀疏标志仍会同步填零，耗时约 10–30 秒/文件，39 个文件仅预处理就会卡近 20 分钟。改为对 NTFS 设置 `FSCTL_SET_SPARSE` 后用原生 `SetFilePointerEx + SetEndOfFile` 扩展，800 MiB 仅约 0.016 秒，磁盘分配为 0；写入完成的区间才实际占盘。所有分片写完后 `fsync` 并用 `os.replace` 原子地重命名为最终 `.mp4`，删除状态文件。
+- **重试与刷新**：单个分片在连接异常、HTTP 429/5xx 下按指数退避重试（默认 8 次上限）；若中途发现直链返回 401/403/410，带锁的刷新逻辑会只调用一次详情 API，让并发工作线程共享新直链并继续从断点写入。完成后核对文件总大小与服务器值。
+- **API 限流**：实测同时发 16 个 `course_vod_urls_new` 详情请求会触发业务 `status=500：请求过于频繁，请稍后再试`。`ResourceClient` 因此用线程本地 `requests.Session`、最多 3 路并发、最小 0.12 秒请求间隔，并对 429/5xx/限流提示做 1、2、4…秒退避重试（最多 6 次）。这只约束小型元数据请求，不影响 Range 下载连接池。
+- **隐私**：传给下载器的签名 URL 不写入状态文件、不当日志输出；异常信息先把带 `key` 的查询值和 JWT 替换为 `<redacted>`。已存在且大小一致的最终文件跳过；`--force` 会重置进度，旧最终文件在新下载完成前保持不动。
+- **逐视角/重试回退**：服务器不支持 Range 或没给大小时回退 `download_via_ytdlp` 单连接顺序下载。当前实测的 `live.sjtu.edu.cn` MP4 直链均支持 Range，走的是并发路径。
 
 ## 6. 与已有开源项目的关系
 
@@ -222,7 +246,7 @@ GET /v1/course_vod_urls_new?courseId=<录像 id>
 - 只使用自己的账号和已有访问权限；不尝试绕过登录、验证码、访问控制或下载权限。
 - JWT 是 bearer 凭据：不要发到聊天、issue、截图里；项目默认忽略 `.sjtudlp/`，也不会把 token 写进下载文件或日志。
 - 录播直链中的 `key` 是带时效的签名（当前响应长度为 47 的查询值），同样按凭据对待：不要提交、分享或长期缓存。需要再次下载时重新运行工具获取新直链。
-- 实测只做了只读 API 查询、Range 探测和 yt-dlp 的 1 MiB 部分下载；没有完整下载任何视频。
+- 经用户明确授权后，2026-12-23 做了一次全量测试：把教学班 8333 的 39 条教师视角（`viewNum=1`）下载到 `F:\sjtudlp-downloads`；过程只调用必要的只读 API 和 Range 下载。测试结果见 4.1。
 - 不要公开传播课程录像；学校政策或课程许可可能另有要求。
 
 ## 8. 限制与后续可能变化
@@ -238,4 +262,4 @@ GET /v1/course_vod_urls_new?courseId=<录像 id>
 1. 在已登录且能播放的浏览器地址栏打开示例链接。
 2. 开发者工具 Network 过滤 `subject_vod_list_new` 和 `course_vod_urls_new`，分别查看请求头/参数/响应。列表里的 `id` 填到详情的 `courseId`。
 3. 复制详情响应 `courseVodViewList[0].url`，在 Network 或命令行只发 `Range: bytes=0-0`，观察 206、`video/mp4`、`Content-Range`。
-4. 用 `yt-dlp "<该直链>" -o "test.%(ext)s"` 下载；若只想小流量验证，可在 yt-dlp 的请求头里加 `Range: bytes=0-1048575`（本次用 Python API 的 `http_headers` 测过），或直接使用本仓库 `--dry-run`。
+4. 用 `yt-dlp "<该直链>" -o "test.%(ext)s"` 下载；若只想小流量验证，可在 yt-dlp 的请求头里加 `Range: bytes=0-1048575`（本次用 Python API 的 `http_headers` 测过），或直接使用本仓库 `--dry-run`。要复现并发方案，直接用本仓库的 `download` 子命令即可。

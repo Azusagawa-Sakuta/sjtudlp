@@ -11,7 +11,7 @@
 1. 从已登录网页的 `sessionStorage` 取得资源管理系统的 JWT。
 2. 带 `jwt-token` 请求头调用录播列表和录播详情 API。
 3. 详情接口 `courseVodViewList[].url` 返回 `https://live.sjtu.edu.cn/.../*.mp4?key=...` 的**带签名直链**，实测 `Content-Type: video/mp4` 且支持 Range。
-4. 把这个直链交给 `yt-dlp` 下载即可。**当前这条链路不需要抓 m3u8、合并音视频或逆向 kmedia 播放器。**
+4. 默认把直链切分成 Range 分片，用全局连接池并发下载；只有服务器不支持 Range 时才回退到 `yt-dlp` 单连接。**当前这条链路不需要抓 m3u8、合并音视频或逆向 kmedia 播放器。**
 
 详细证据、接口字段和实测数据见 [docs/research.md](docs/research.md)。
 
@@ -82,17 +82,30 @@ python sjtudlp.py download "<PLAY_CENTER_URL>" --pick latest --view all --dry-ru
 
 `--view` 的编号（来自网页前端）：`1=教师1`、`2=教师2`、`3=学生1`、`4=学生2`、`5=PPT`、`6=电子白板`、`7=合成通道`。不同录像可用的视角可能不同；`all` 只下载实际存在的视角。每个视角是一个独立 MP4，本工具不做拼接或转码。
 
+### 并发下载
+
+默认 `--jobs 32` 是**全局**连接上限，不是每个文件 32 路。所有选中的录像/视角共用同一个线程池：
+
+- 详情和探测请求并发执行；录播详情 API 对突发请求会限流（实测 16 个并发详情请求触发 `status=500 请求过于频繁`），所以 API 侧只有 3 路、间隔限速并自动退避重试。大流量在 CDN 直链侧并发。
+- 每个文件按 `--chunk-mib`（默认 8 MiB）切分为 Range 分片，任务按文件轮转排队；同一视频的多个分片、多个视频的分片会同时处于下载中。
+- 每个文件先创建稀疏的 `<目标>.mp4.part` 和 `<目标>.mp4.part.state.json`（记录已完成的字节区间，不保存直链）。中断或部分失败后重新运行同一命令，只补缺失区间；旧版 yt-dlp 留下的连续 `.part` 也可复用。结束时核对大小，改为最终 `.mp4`，并删除状态文件。
+- 遇到 401/403/410 会尝试重新请求详情，换用新签名直链；网络错误、500/429 会退避重试。默认一条分片最多尝试 8 次，失败时已完成的区间仍保留供下次续传。
+- `--jobs 64` 或更高可以继续加连接，但 SJTU CDN 或线路可能先成为瓶颈；本机早期短测在 16–64 路之间没有线性加速，39 集完整测试在 32 路下平均 26.9 MiB/s。可按网络情况调整，`--jobs 1` 可强制串行。
+- Windows 上普通 `truncate` 扩展 800 MiB 会同步填零耗时数十秒；实现通过 NTFS 稀疏标志和原生 `SetEndOfFile` 避免了这个预处理瓶颈。
+
 ### 其他选项
 
 | 命令/选项 | 作用 |
 | --- | --- |
 | `list ... --json` | 输出不含 URL/用户信息的 JSON 元数据 |
 | `download ... --dry-run` | 只解析、检查直链和文件大小，不写文件 |
+| `download ... --jobs N` | 全局并发 Range 连接数（默认 `32`；`1` 为串行） |
+| `download ... --chunk-mib N` | 每个 Range 分片大小，单位 MiB（默认 `8`） |
 | `download ... --jwt-file 文件` | 指定包含 JWT 的文件 |
 | `download ... --out 目录` | 指定输出根目录 |
-| `download ... --force` | 覆盖已存在的目标文件 |
+| `download ... --force` | 忽略旧进度并重新下载，完成后覆盖目标文件 |
 
-退出码：`0` 成功，`1` 的一般请求/下载错误，`2` 缺少 JWT、JWT 过期或被拒绝，`130` 用户中断。下载由 `yt-dlp` 完成，中断后保留的 `.part` 一般可在下次运行同一命令时续传；程序下载完成后会核对服务器报告的总大小。
+退出码：`0` 成功，`1` 的一般请求/下载错误，`2` 缺少 JWT、JWT 过期或被拒绝，`130` 用户中断。默认由内置的并发 Range 下载器完成；服务器不支持 Range 或没有返回文件大小时才回退 `yt-dlp` 单连接。程序下载完成后会核对服务器报告的总大小。
 
 ## 调研速览
 
@@ -100,7 +113,8 @@ python sjtudlp.py download "<PLAY_CENTER_URL>" --pick latest --view all --dry-ru
 - 登录态 JWT 保存在 `sessionStorage` 的 `jy-application-resourcemanage-ui_STORAGE_KEY_JWT_TOKEN`；请求头名字是 `jwt-token`。未登录请求会被拒绝（HTTP 401/重定向到授权页）。
 - 录播列表：`GET /v1/subject_vod_list_new?page.pageIndex=1&page.pageSize=1000&teclIds=<教学班ID>&...`。
 - 录播详情：`GET /v1/course_vod_urls_new?courseId=<录像ID>`。
-- 2026-12-22 在用户已登录的会话上做的只读实测：示例链接解出教学班 `8333`，列表返回 39 条录像；录像 `291838` 的 `courseVodViewList` 有两个视角（1=教师1、5=PPT），直链在 `live.sjtu.edu.cn/mnt/record.../*.mp4`，`Range: bytes=0-0` 返回 `206`、`video/mp4`。对直链用 `yt-dlp` 实测下载前 1 MiB，文件含正常的 MP4 `ftyp`/`moov` 结构。未下载完整视频。
+- 2026-12-22 的只读实测：示例链接解出教学班 `8333`，列表返回 39 条录像；录像 `291838` 的 `courseVodViewList` 有两个视角（1=教师1、5=PPT），直链在 `live.sjtu.edu.cn/mnt/record.../*.mp4`，`Range: bytes=0-0` 返回 `206`、`video/mp4`。
+- 2026-12-23 经用户授权做全量并发测试：用 `--pick all --view 1 --jobs 32` 将 39 个教师视角下载到 `F:\sjtudlp-downloads\数学史\`，共 **39 个 MP4、33,378,319,754 字节（31.09 GiB）**，约 19 分 44 秒完成。39 个文件大小均与重新探测的服务器长度一致，MP4 `ftyp`/`mvhd` 可解析，结束后无 `.part`/状态文件残留。详见 [docs/research.md](docs/research.md) 的 4.1。
 - 直链里的 `key` 是临时签名，不应缓存、提交或分享；工具每次运行都会重新请求详情接口获取新直链。
 
 更完整的技术说明、上游项目参考和限制见 [docs/research.md](docs/research.md)。
@@ -111,13 +125,14 @@ python sjtudlp.py download "<PLAY_CENTER_URL>" --pick latest --view all --dry-ru
 python -m unittest discover -s tests -v
 ```
 
-测试完全离线，覆盖示例链接解密、JWT 检查、序号/视角解析、分页与排序、响应过滤、文件名和敏感信息脱敏。
+测试完全离线（25 项），覆盖示例链接解密、JWT 检查、序号/视角解析、分页与排序、响应过滤、文件名和敏感信息脱敏，以及本地 Range 服务上的并发、旧 `.part` 续传、状态恢复、瞬态错误重试、直链刷新、API 限流退避等行为。
 
 ## 文件
 
 - [sjtudlp.py](sjtudlp.py)：命令行实现
 - [requirements.txt](requirements.txt)：Python 依赖
 - [tests/test_sjtudlp.py](tests/test_sjtudlp.py)：离线单元测试
+- [tests/test_concurrency.py](tests/test_concurrency.py)：并发下载与恢复测试（本地 Range HTTP 服务）
 - [docs/research.md](docs/research.md)：调研记录
 
 ## 限制
@@ -125,4 +140,4 @@ python -m unittest discover -s tests -v
 - 面向 `v.sjtu.edu.cn` 资源管理平台的 `play-center` / `play-video` 录像。直播、Canvas 中其他形态的视频（例如 LTI `jy-application-canvas-sjtu`、旧版接口）未在本次实测范围内。
 - 需要有效的视频 JWT 和对应的课程访问权限；不提供登录、验证码或权限绕过。
 - SJTU 前端或 API 更新后，解密参数、字段名或 `viewNum` 含义可能变化，需要按 [docs/research.md](docs/research.md) 的方法重新核对。
-- 仅实现顺序下载直链，未做多连接加速、转码或视角合成。
+- 仅下载原始 MP4 分片，不做转码或视角合成；并发上限由 `--jobs` 控制，实际速度取决于网络和 SJTU CDN。

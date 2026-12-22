@@ -11,10 +11,13 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 import re
 import sys
+import threading
 import time
 import unicodedata
 from dataclasses import dataclass
@@ -26,7 +29,7 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 import requests
 
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 API_BASE = "https://v.sjtu.edu.cn/jy-application-resourcemanage"
 UI_URL = "https://v.sjtu.edu.cn/jy-application-resourcemanage-ui/"
@@ -61,6 +64,27 @@ AUTH_FAILURE_STATUS = {401, 403, 10013, 10014, 10015, 203100, 203103}
 PAGE_SIZE = 1000
 MAX_PAGES = 1000
 
+# Concurrent Range downloader defaults.  These are a global connection cap,
+# shared by every selected recording and view, not a per-file cap.
+DEFAULT_JOBS = 32
+DEFAULT_CHUNK_SIZE = 8 * 1024 * 1024
+RANGE_BLOCK_SIZE = 512 * 1024
+MAX_CHUNK_ATTEMPTS = 8
+MAX_URL_REFRESHES = 5
+RETRY_BASE_DELAY = 0.5
+RETRY_MAX_DELAY = 8.0
+STATE_VERSION = 1
+
+# The resource-management API rate-limits bursts (observed when opening 16
+# detail requests at once). Keep metadata calls modest and retry transient
+# throttling; large video transfers use the separate Range downloader.
+API_CONCURRENCY = 3
+API_MIN_INTERVAL = 0.12
+API_MAX_ATTEMPTS = 6
+API_RETRY_BASE_DELAY = 1.0
+API_TRANSIENT_STATUS = {429, 500, 502, 503, 504}
+API_TRANSIENT_HTTP = {429, 500, 502, 503, 504}
+
 
 class SjtuError(Exception):
     """An error that can be shown to the user without a traceback."""
@@ -90,6 +114,8 @@ class StreamProbe:
     content_type: str
     size: int | None
     accepts_ranges: bool
+    etag: str | None = None
+    last_modified: str | None = None
 
 
 def _to_int(value: Any) -> int | None:
@@ -247,13 +273,102 @@ def validate_jwt(token: str) -> int | None:
     return exp
 
 
+class _TransientApiError(Exception):
+    def __init__(self, message: str, retry_after: str | None = None) -> None:
+        super().__init__(message)
+        self.message = message
+        self.retry_after = retry_after
+
+
 class ResourceClient:
     """Read-only client for the endpoints used by the play-center frontend."""
 
     def __init__(self, jwt: str, *, timeout: float = 30.0) -> None:
         self.jwt = jwt
         self.timeout = timeout
-        self.session = requests.Session()
+        self._local = threading.local()
+        self._api_slots = threading.BoundedSemaphore(API_CONCURRENCY)
+        self._pace_lock = threading.Lock()
+        self._next_request_at = 0.0
+
+    def _session(self) -> requests.Session:
+        session = getattr(self._local, "session", None)
+        if session is None:
+            session = requests.Session()
+            self._local.session = session
+        return session
+
+    def _pace_api(self) -> None:
+        with self._pace_lock:
+            wait = self._next_request_at - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+            self._next_request_at = time.monotonic() + API_MIN_INTERVAL
+
+    def _request_json_once(
+        self,
+        path: str,
+        params: list[tuple[str, str]] | dict[str, str],
+        headers: dict[str, str],
+    ) -> dict[str, Any]:
+        with self._api_slots:
+            try:
+                response = self._session().get(
+                    API_BASE + path,
+                    params=params,
+                    headers=headers,
+                    timeout=self.timeout,
+                    allow_redirects=False,
+                )
+            except requests.RequestException as exc:
+                raise _TransientApiError(
+                    f"网络连接失败（{type(exc).__name__}）"
+                ) from exc
+
+            if response.status_code in (401, 403) or 300 <= response.status_code < 400:
+                raise AuthError(
+                    f"视频服务拒绝了当前登录态（HTTP {response.status_code}）。"
+                    "请在浏览器中重新打开录像页面并更新 JWT。"
+                )
+            if response.status_code in API_TRANSIENT_HTTP:
+                raise _TransientApiError(
+                    f"HTTP {response.status_code}",
+                    response.headers.get("retry-after"),
+                )
+            if response.status_code >= 400:
+                raise SjtuError(f"视频服务返回 HTTP {response.status_code}。")
+            try:
+                payload = response.json()
+            except ValueError as exc:
+                raise AuthError(
+                    "视频服务返回的不是 JSON，登录态可能已失效或请求被重定向。"
+                    "请在浏览器中重新打开录像页面并更新 JWT。"
+                ) from exc
+
+        if not isinstance(payload, dict):
+            raise SjtuError("视频服务返回了无法识别的数据。")
+
+        status = _to_int(payload.get("status"))
+        if status in AUTH_FAILURE_STATUS:
+            raise AuthError(
+                "视频 JWT 已被拒绝或已过期。请在浏览器中刷新录像页面，"
+                "重新取得 JWT 后再试。"
+            )
+        if status == 200:
+            return payload
+
+        message = str(
+            payload.get("message") or payload.get("msg") or payload.get("desc") or "未知错误"
+        )
+        message = redact_text(message)[:200]
+        lower_message = message.lower()
+        throttled = any(
+            hint in lower_message
+            for hint in ("频繁", "稍后", "繁忙", "rate limit", "too many", "timeout")
+        )
+        if status in API_TRANSIENT_STATUS or throttled:
+            raise _TransientApiError(f"status={status}：{message}")
+        raise SjtuError(f"视频服务返回 status={status}：{message}")
 
     def get_json(
         self, path: str, params: list[tuple[str, str]] | dict[str, str]
@@ -264,47 +379,25 @@ class ResourceClient:
             "User-Agent": USER_AGENT,
             "jwt-token": self.jwt,
         }
-        try:
-            response = self.session.get(
-                API_BASE + path,
-                params=params,
-                headers=headers,
-                timeout=self.timeout,
-                allow_redirects=False,
-            )
-        except requests.RequestException as exc:
-            raise SjtuError(
-                "连接交大视频服务失败。请检查网络或代理设置后重试。"
-            ) from exc
-
-        if response.status_code in (401, 403) or 300 <= response.status_code < 400:
-            raise AuthError(
-                f"视频服务拒绝了当前登录态（HTTP {response.status_code}）。"
-                "请在浏览器中重新打开录像页面并更新 JWT。"
-            )
-        if response.status_code >= 400:
-            raise SjtuError(f"视频服务返回 HTTP {response.status_code}。")
-        try:
-            payload = response.json()
-        except ValueError as exc:
-            raise AuthError(
-                "视频服务返回的不是 JSON，登录态可能已失效或请求被重定向。"
-                "请在浏览器中重新打开录像页面并更新 JWT。"
-            ) from exc
-        if not isinstance(payload, dict):
-            raise SjtuError("视频服务返回了无法识别的数据。")
-
-        status = _to_int(payload.get("status"))
-        if status in AUTH_FAILURE_STATUS:
-            raise AuthError(
-                "视频 JWT 已被拒绝或已过期。请在浏览器中刷新录像页面，"
-                "重新取得 JWT 后再试。"
-            )
-        if status != 200:
-            message = payload.get("message") or payload.get("msg") or payload.get("desc")
-            message = redact_text(str(message or "未知错误"))[:200]
-            raise SjtuError(f"视频服务返回 status={status}：{message}")
-        return payload
+        for attempt in range(1, API_MAX_ATTEMPTS + 1):
+            self._pace_api()
+            try:
+                return self._request_json_once(path, params, headers)
+            except _TransientApiError as exc:
+                if attempt >= API_MAX_ATTEMPTS:
+                    raise SjtuError(
+                        f"视频服务暂时不可用：{exc.message}（已重试 {attempt} 次）"
+                    ) from exc
+                delay = min(
+                    30.0, API_RETRY_BASE_DELAY * (2 ** (attempt - 1))
+                )
+                if exc.retry_after:
+                    try:
+                        delay = min(30.0, max(0.0, float(exc.retry_after)))
+                    except ValueError:
+                        pass
+                time.sleep(delay)
+        raise AssertionError("unreachable")
 
     def list_recordings(self, tecl_id: int) -> list[dict[str, Any]]:
         """Fetch every VOD record for a teaching class and sort oldest first."""
@@ -607,9 +700,587 @@ def probe_stream(url: str, *, timeout: float = 30.0) -> StreamProbe:
                 content_type=content_type or "未知",
                 size=size,
                 accepts_ranges=accept_ranges,
+                etag=response.headers.get("etag"),
+                last_modified=response.headers.get("last-modified"),
             )
     except requests.RequestException as exc:
         raise DownloadError("检查视频直链时网络出错。") from exc
+
+
+def normalize_intervals(intervals: Any, size: int) -> list[tuple[int, int]]:
+    """Validate and merge half-open byte intervals within ``[0, size)``."""
+
+    if not isinstance(intervals, list) or size <= 0:
+        return []
+    valid: list[tuple[int, int]] = []
+    for pair in intervals:
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            continue
+        start, end = _to_int(pair[0]), _to_int(pair[1])
+        if start is None or end is None:
+            continue
+        if start < 0 or end <= start or end > size:
+            continue
+        valid.append((start, end))
+    valid.sort()
+    merged: list[tuple[int, int]] = []
+    for start, end in valid:
+        if merged and start <= merged[-1][1]:
+            if end > merged[-1][1]:
+                merged[-1] = (merged[-1][0], end)
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def pending_ranges(
+    completed: list[tuple[int, int]], size: int, chunk_size: int
+) -> list[tuple[int, int]]:
+    """Split the gaps of ``completed`` into bounded, half-open Range jobs."""
+
+    if size <= 0:
+        return []
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be positive")
+
+    pending: list[tuple[int, int]] = []
+
+    def add_gap(start: int, end: int) -> None:
+        for pos in range(start, end, chunk_size):
+            pending.append((pos, min(pos + chunk_size, end)))
+
+    cursor = 0
+    for start, end in normalize_intervals(completed, size):
+        if start > cursor:
+            add_gap(cursor, start)
+        cursor = max(cursor, end)
+    if cursor < size:
+        add_gap(cursor, size)
+    return pending
+
+
+def interleave_pending(
+    jobs: list["RangeDownloadJob"],
+) -> list[tuple["RangeDownloadJob", int, int]]:
+    """Round-robin chunks from every file so all files get workers early."""
+
+    queues = [deque(job.pending) for job in jobs]
+    tasks: list[tuple[RangeDownloadJob, int, int]] = []
+    while any(queues):
+        for job, queue in zip(jobs, queues):
+            if queue:
+                start, end = queue.popleft()
+                tasks.append((job, start, end))
+    return tasks
+
+
+def _read_state_file(path: Path) -> Any:
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            return json.load(handle)
+    except (OSError, ValueError):
+        return None
+
+
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    temp_path = path.with_name(path.name + ".tmp")
+    try:
+        with temp_path.open("w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=True, separators=(",", ":"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, path)
+    except OSError as exc:
+        try:
+            temp_path.unlink()
+        except OSError:
+            pass
+        raise DownloadError(
+            f"写入下载进度文件失败：{exc.strerror or type(exc).__name__}"
+        ) from exc
+
+
+def _set_sparse_os_handle(os_handle: int) -> bool:
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        device_io_control = kernel32.DeviceIoControl
+        device_io_control.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+            wintypes.LPVOID,
+        ]
+        device_io_control.restype = wintypes.BOOL
+        returned = wintypes.DWORD()
+        return bool(
+            device_io_control(
+                os_handle,
+                0x000900C4,  # FSCTL_SET_SPARSE
+                None,
+                0,
+                None,
+                0,
+                ctypes.byref(returned),
+                None,
+            )
+        )
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
+def _allocate_part_file(path: Path, size: int, *, preserve_existing: bool) -> None:
+    """Create/extend the progress file without eagerly zero-filling gigabytes.
+
+    Python's ``FileIO.truncate`` on Windows zero-fills the extension even
+    after FSCTL_SET_SPARSE, which took roughly 10-30 seconds for an 800 MiB
+    file. The native SetEndOfFile path on a sparse handle is instant and
+    leaves the unread range as holes; every byte is overwritten by the
+    worker before the file is finalized.
+    """
+
+    if os.name != "nt":
+        mode = "r+b" if preserve_existing else "wb"
+        with path.open(mode) as handle:
+            handle.truncate(size)
+        return
+
+    # Create/truncate to an empty file first when starting fresh.
+    if not preserve_existing:
+        with path.open("wb"):
+            pass
+
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    set_pointer = kernel32.SetFilePointerEx
+    set_pointer.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_longlong,
+        ctypes.POINTER(ctypes.c_longlong),
+        wintypes.DWORD,
+    ]
+    set_pointer.restype = wintypes.BOOL
+    set_end = kernel32.SetEndOfFile
+    set_end.argtypes = [wintypes.HANDLE]
+    set_end.restype = wintypes.BOOL
+
+    import msvcrt
+
+    fd = os.open(path, os.O_RDWR | getattr(os, "O_BINARY", 0))
+    try:
+        os_handle = msvcrt.get_osfhandle(fd)
+        _set_sparse_os_handle(os_handle)
+        if not set_pointer(os_handle, size, None, 0):
+            raise OSError(ctypes.get_last_error(), "SetFilePointerEx failed")
+        if not set_end(os_handle):
+            raise OSError(ctypes.get_last_error(), "SetEndOfFile failed")
+    finally:
+        os.close(fd)
+
+
+class RangeDownloadJob:
+    """One MP4 file split into concurrently downloadable byte ranges.
+
+    ``.part`` is preallocated to the final size and ``.part.state.json`` holds
+    the completed byte intervals.  Progress is therefore preserved after an
+    interruption or a failed chunk, and a legacy contiguous yt-dlp ``.part``
+    file is treated as a completed prefix that can be resumed concurrently.
+    """
+
+    def __init__(
+        self,
+        *,
+        tag: str,
+        subject: str,
+        start_time: str,
+        label: str,
+        view_num: int,
+        url: str,
+        target: Path,
+        size: int,
+        etag: str | None,
+        last_modified: str | None,
+        chunk_size: int,
+        refresh_callback: Any = None,
+        print_lock: threading.Lock | None = None,
+    ) -> None:
+        self.tag = tag
+        self.subject = subject
+        self.start_time = start_time
+        self.label = label
+        self.view_num = view_num
+        self.url = url
+        self.target = Path(target)
+        self.part_path = self.target.with_name(self.target.name + ".part")
+        self.state_path = self.target.with_name(
+            self.target.name + ".part.state.json"
+        )
+        self.size = size
+        self.etag = etag
+        self.last_modified = last_modified
+        self.chunk_size = chunk_size
+        self.refresh_callback = refresh_callback
+        self.print_lock = print_lock or threading.Lock()
+        self.lock = threading.RLock()
+        self.refresh_lock = threading.Lock()
+        self.completed: list[tuple[int, int]] = []
+        self.pending: list[tuple[int, int]] = []
+        self.bytes_done = 0
+        self.error: str | None = None
+        self.refresh_count = 0
+        self._last_progress_bucket = 10
+
+    def _state_matches(self, state: Any) -> bool:
+        if not isinstance(state, dict):
+            return False
+        return (
+            state.get("version") == STATE_VERSION
+            and _to_int(state.get("size")) == self.size
+            and state.get("etag") == self.etag
+            and state.get("last_modified") == self.last_modified
+        )
+
+    def _write_state_locked(self) -> None:
+        _write_json_atomic(
+            self.state_path,
+            {
+                "version": STATE_VERSION,
+                "size": self.size,
+                "etag": self.etag,
+                "last_modified": self.last_modified,
+                "completed": [list(pair) for pair in self.completed],
+            },
+        )
+
+    def prepare(self, *, force: bool = False, dry_run: bool = False) -> None:
+        if self.size <= 0:
+            raise DownloadError("服务器没有返回有效的文件大小，无法分片下载。")
+        if self.chunk_size <= 0:
+            raise DownloadError("分片大小必须大于 0。")
+        if self.part_path.exists() and not self.part_path.is_file():
+            raise DownloadError(f".part 路径不是普通文件：{self.part_path}")
+
+        part_exists = self.part_path.is_file()
+        part_size = self.part_path.stat().st_size if part_exists else 0
+        state = None if force else _read_state_file(self.state_path)
+        matched = False
+        completed: list[tuple[int, int]] = []
+
+        if not force and state is not None and self._state_matches(state):
+            intervals = normalize_intervals(state.get("completed"), self.size)
+            completed_end = intervals[-1][1] if intervals else 0
+            if part_exists and part_size >= completed_end:
+                completed = intervals
+                matched = True
+
+        if not matched and not force and part_exists:
+            if 0 < part_size < self.size:
+                # yt-dlp and the previous version leave a contiguous prefix.
+                completed = [(0, part_size)]
+            elif part_size == self.size:
+                raise DownloadError(
+                    "发现大小完整但没有可用进度记录的 .part 文件，无法安全判断内容；"
+                    "请使用 --force 重新下载。"
+                )
+            elif part_size > self.size:
+                raise DownloadError(
+                    "现有的 .part 文件比服务器文件还大，可能已经损坏；请使用 --force 重新下载。"
+                )
+
+        self.completed = completed
+        self.pending = pending_ranges(completed, self.size, self.chunk_size)
+        self.bytes_done = sum(end - start for start, end in completed)
+        self._last_progress_bucket = min(10, self.bytes_done * 10 // self.size)
+
+        if dry_run:
+            return
+
+        self.target.parent.mkdir(parents=True, exist_ok=True)
+        # Persist the interval state before extending .part: if interrupted in
+        # between, the next run still knows which bytes are valid.
+        self._write_state_locked()
+        try:
+            _allocate_part_file(
+                self.part_path,
+                self.size,
+                preserve_existing=part_exists and not force,
+            )
+        except OSError as exc:
+            raise DownloadError(
+                f"无法创建或扩展 .part 文件：{exc.strerror or type(exc).__name__}"
+            ) from exc
+
+    def has_error(self) -> bool:
+        return self.error is not None
+
+    def set_error(self, message: str) -> None:
+        with self.lock:
+            if self.error is None:
+                self.error = message
+
+    def current_url(self) -> str:
+        return self.url
+
+    def refresh_url(self, failed_url: str) -> str:
+        """Refresh a signed URL once even if many workers see it expire."""
+
+        with self.refresh_lock:
+            if self.url != failed_url:
+                return self.url
+            if self.refresh_callback is None:
+                raise DownloadError("视频直链已失效，且无法自动刷新；请重新运行命令。")
+            try:
+                fresh = self.refresh_callback()
+            except SjtuError as exc:
+                raise DownloadError(f"刷新视频直链失败：{exc}") from exc
+            if not isinstance(fresh, str) or not fresh.startswith(
+                ("http://", "https://")
+            ):
+                raise DownloadError("刷新视频直链失败：没有取得新的有效链接。")
+            self.url = fresh
+            self.refresh_count += 1
+            return fresh
+
+    def mark_complete(self, start: int, end: int) -> None:
+        progress_line: str | None = None
+        with self.lock:
+            self.completed = normalize_intervals(
+                [*self.completed, (start, end)], self.size
+            )
+            self.bytes_done = sum(
+                interval_end - interval_start
+                for interval_start, interval_end in self.completed
+            )
+            self._write_state_locked()
+            bucket = 10 if self.bytes_done >= self.size else self.bytes_done * 10 // self.size
+            if bucket > self._last_progress_bucket:
+                self._last_progress_bucket = bucket
+                percent = min(100, int(self.bytes_done * 100 / self.size))
+                progress_line = (
+                    f"  进度 [{self.tag} {self.label}] {percent:3d}%  "
+                    f"{human_size(self.bytes_done)} / {human_size(self.size)}"
+                )
+        if progress_line:
+            with self.print_lock:
+                print(progress_line, file=sys.stderr, flush=True)
+
+    def is_complete(self) -> bool:
+        with self.lock:
+            return self.error is None and self.completed == [(0, self.size)]
+
+    def finalize(self) -> None:
+        with self.lock:
+            if self.error is not None:
+                raise DownloadError(self.error)
+            if self.completed != [(0, self.size)]:
+                raise DownloadError("仍有分段尚未完成，暂时不能合并为最终文件。")
+        try:
+            actual_size = self.part_path.stat().st_size
+            if actual_size != self.size:
+                raise DownloadError(
+                    f".part 文件大小不符（本地 {actual_size}，服务器 {self.size}）。"
+                )
+            with self.part_path.open("r+b") as handle:
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(self.part_path, self.target)
+        except DownloadError:
+            raise
+        except OSError as exc:
+            raise DownloadError(
+                f"完成合并时移动文件失败：{exc.strerror or type(exc).__name__}"
+            ) from exc
+        try:
+            self.state_path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+        print(f"完成：{self.target}（{human_size(self.size)}）", flush=True)
+
+
+_DOWNLOAD_THREAD_LOCAL = threading.local()
+
+
+def _download_session() -> requests.Session:
+    session = getattr(_DOWNLOAD_THREAD_LOCAL, "session", None)
+    if session is None:
+        session = requests.Session()
+        _DOWNLOAD_THREAD_LOCAL.session = session
+    return session
+
+
+def _retry_delay(failures: int, retry_after: str | None) -> float:
+    if retry_after:
+        try:
+            seconds = float(retry_after)
+        except ValueError:
+            seconds = -1.0
+        if seconds >= 0:
+            return min(30.0, seconds)
+    return min(RETRY_MAX_DELAY, RETRY_BASE_DELAY * (2 ** max(0, failures - 1)))
+
+
+def download_range_chunk(
+    job: RangeDownloadJob, start: int, end: int, stop_event: threading.Event
+) -> None:
+    """Stream one half-open byte range ``[start, end)`` into ``.part``."""
+
+    if end <= start or stop_event.is_set() or job.has_error():
+        return
+    try:
+        with job.part_path.open("r+b") as handle:
+            pos = start
+            failures = 0
+            refreshes = 0
+            while pos < end:
+                if stop_event.is_set() or job.has_error():
+                    return
+                url = job.current_url()
+                try:
+                    with _download_session().get(
+                        url,
+                        headers={
+                            "Referer": UI_URL,
+                            "User-Agent": USER_AGENT,
+                            "Range": f"bytes={pos}-{end - 1}",
+                            "Accept-Encoding": "identity",
+                        },
+                        timeout=(15, 60),
+                        stream=True,
+                        allow_redirects=True,
+                    ) as response:
+                        status = response.status_code
+                        if status in (401, 403, 410):
+                            refreshes += 1
+                            if refreshes > MAX_URL_REFRESHES:
+                                raise DownloadError(
+                                    f"分段请求持续被拒绝（HTTP {status}），刷新直链后仍无法下载。"
+                                )
+                            job.refresh_url(url)
+                            continue
+                        if status == 429 or 500 <= status < 600:
+                            failures += 1
+                            if failures >= MAX_CHUNK_ATTEMPTS:
+                                raise DownloadError(
+                                    f"分段请求连续遇到 HTTP {status}，重试 {MAX_CHUNK_ATTEMPTS} 次仍失败。"
+                                )
+                            if stop_event.wait(
+                                _retry_delay(failures, response.headers.get("retry-after"))
+                            ):
+                                return
+                            continue
+                        if status != 206:
+                            raise DownloadError(
+                                f"分段请求返回 HTTP {status}（预期 206），服务器可能不再支持 Range。"
+                            )
+
+                        content_type = (
+                            response.headers.get("content-type") or ""
+                        ).split(";", 1)[0].strip().lower()
+                        if content_type.startswith(("text/", "application/json")):
+                            raise DownloadError(
+                                "分段接口返回了网页/JSON 而不是视频，直链可能已过期。"
+                            )
+                        content_range = response.headers.get("content-range") or ""
+                        match = re.fullmatch(
+                            r"bytes\s+(\d+)-(\d+)/(\d+)\s*", content_range, re.I
+                        )
+                        if not match:
+                            raise DownloadError("分段响应缺少有效的 Content-Range。")
+                        cr_start, cr_end, cr_total = (
+                            int(match.group(1)),
+                            int(match.group(2)),
+                            int(match.group(3)),
+                        )
+                        if cr_total != job.size:
+                            raise DownloadError(
+                                "服务器上的文件大小与探测时不一致，请重新运行以获取新的直链。"
+                            )
+                        if cr_start != pos or cr_end < cr_start or cr_end >= end:
+                            raise DownloadError("服务器返回了错误的分段字节范围。")
+
+                        for block in response.iter_content(
+                            chunk_size=RANGE_BLOCK_SIZE
+                        ):
+                            if stop_event.is_set() or job.has_error():
+                                return
+                            if not block:
+                                continue
+                            if pos + len(block) - 1 > cr_end:
+                                raise DownloadError("服务器返回了超出请求分段范围的数据。")
+                            handle.seek(pos)
+                            handle.write(block)
+                            pos += len(block)
+
+                        if pos <= cr_end:
+                            failures += 1
+                            if failures >= MAX_CHUNK_ATTEMPTS:
+                                raise DownloadError(
+                                    "分段响应多次提前结束，无法取得完整的字节范围。"
+                                )
+                            if stop_event.wait(_retry_delay(failures, None)):
+                                return
+                            continue
+                        # A full 206 response (or a shorter permitted range)
+                        # completed; loop if the server returned less than asked.
+                        failures = 0
+                except requests.RequestException as exc:
+                    failures += 1
+                    if failures >= MAX_CHUNK_ATTEMPTS:
+                        raise DownloadError(
+                            f"分段下载网络错误（{type(exc).__name__}），"
+                            f"重试 {MAX_CHUNK_ATTEMPTS} 次仍失败。"
+                        ) from exc
+                    if stop_event.wait(_retry_delay(failures, None)):
+                        return
+            handle.flush()
+        job.mark_complete(start, end)
+    except SjtuError as exc:
+        job.set_error(str(exc))
+    except OSError as exc:
+        job.set_error(
+            f"写入分段文件失败：{exc.strerror or type(exc).__name__}"
+        )
+    except Exception as exc:  # Never leak a signed URL through a traceback.
+        job.set_error(f"分段下载异常：{type(exc).__name__}")
+
+
+def run_concurrent_range_jobs(
+    jobs: list[RangeDownloadJob], *, workers: int, stop_event: threading.Event
+) -> None:
+    """Run all pending chunks from all jobs in one global worker pool."""
+
+    tasks = interleave_pending(jobs)
+    if not tasks:
+        return
+    worker_count = max(1, min(workers, len(tasks)))
+    executor = ThreadPoolExecutor(
+        max_workers=worker_count, thread_name_prefix="sjtudlp"
+    )
+    futures = [
+        executor.submit(download_range_chunk, job, start, end, stop_event)
+        for job, start, end in tasks
+    ]
+    try:
+        for future in as_completed(futures):
+            future.result()
+    except BaseException:
+        stop_event.set()
+        for future in futures:
+            future.cancel()
+        executor.shutdown(wait=True, cancel_futures=True)
+        raise
+    else:
+        executor.shutdown(wait=True)
 
 
 class _YdlLogger:
@@ -789,70 +1460,282 @@ def _handle_download(args: argparse.Namespace, client: ResourceClient) -> int:
         raise SjtuError(f"教学班 {share.tecl_id} 没有找到可点播的录像。")
     picks = parse_pick_spec(args.pick, len(records))
     requested_views = parse_view_spec(args.view)
-
+    workers = max(1, int(args.jobs))
+    chunk_size = int(args.chunk_mib) * 1024 * 1024
     failures = 0
-    for pick in picks:
+    print_lock = threading.Lock()
+
+    def resolve_one(pick: int) -> dict[str, Any]:
+        record = records[pick - 1]
+        course_id = _to_int(record.get("id"))
+        try:
+            available = client.fetch_views(course_id if course_id is not None else "")
+        except SjtuError as exc:
+            return {
+                "error": str(exc),
+                "views": [],
+                "missing": [],
+                "available_nums": [],
+            }
+        by_view = {view["viewNum"]: view for view in available}
+        if requested_views is None:
+            selected = list(available)
+            missing: list[int] = []
+        else:
+            missing = [num for num in requested_views if num not in by_view]
+            selected = [by_view[num] for num in requested_views if num in by_view]
+        return {
+            "error": None,
+            "views": selected,
+            "missing": missing,
+            "available_nums": sorted(by_view),
+        }
+
+    # Fetch details for every selected recording in parallel. Each thread uses
+    # its own requests.Session inside ResourceClient; ResourceClient also caps
+    # API concurrency and paces requests because this endpoint rate-limits
+    # bursts (observed with 16 simultaneous detail requests).
+    with ThreadPoolExecutor(
+        max_workers=min(API_CONCURRENCY, len(picks)),
+        thread_name_prefix="sjtudlp-detail",
+    ) as executor:
+        resolved = list(executor.map(resolve_one, picks))
+
+    items: list[dict[str, Any]] = []
+    for pick, info in zip(picks, resolved):
         record = records[pick - 1]
         course_id = _to_int(record.get("id"))
         subject = str(record.get("subjName") or record.get("courName") or "")
         start = str(record.get("courBeginTime") or "")
         tag = f"#{pick} courseId={course_id}"
+        if info["error"]:
+            print(f"[失败] {tag}：{info['error']}", file=sys.stderr)
+            failures += 1
+            continue
+        missing = info["missing"]
+        if missing:
+            available_text = ", ".join(str(num) for num in info["available_nums"]) or "无"
+            print(
+                f"[失败] {tag}：没有视角 {missing}；这条录像可用视角：{available_text}。",
+                file=sys.stderr,
+            )
+            failures += len(missing)
+        if not info["views"]:
+            if not missing:
+                print(f"[失败] {tag}：接口没有返回可用的播放视角。", file=sys.stderr)
+                failures += 1
+            continue
+        for view in info["views"]:
+            view_num = view["viewNum"]
+            items.append(
+                {
+                    "pick": pick,
+                    "record": record,
+                    "course_id": course_id,
+                    "view": view,
+                    "view_num": view_num,
+                    "tag": tag,
+                    "subject": subject,
+                    "start": start,
+                    "label": f"视角{view_num}/{view_label(view_num)}",
+                    "target": build_output_path(args.out, record, view_num),
+                }
+            )
+
+    # Probe every signed URL in parallel and decide Range vs yt-dlp fallback.
+    def probe_one(item: dict[str, Any]) -> tuple[dict[str, Any], StreamProbe | None, str | None]:
         try:
-            available = client.fetch_views(course_id or "")
+            return item, probe_stream(item["view"]["url"]), None
         except SjtuError as exc:
-            print(f"[失败] {tag}：{exc}", file=sys.stderr)
+            return item, None, str(exc)
+
+    probed: list[tuple[dict[str, Any], StreamProbe | None, str | None]] = []
+    if items:
+        with ThreadPoolExecutor(
+            max_workers=min(workers, len(items)),
+            thread_name_prefix="sjtudlp-probe",
+        ) as executor:
+            probed = list(executor.map(probe_one, items))
+
+    range_jobs: list[RangeDownloadJob] = []
+    fallback_items: list[tuple[dict[str, Any], StreamProbe]] = []
+
+    for item, probe, error in probed:
+        tag = item["tag"]
+        label = item["label"]
+        subject = item["subject"]
+        start = item["start"]
+        target: Path = item["target"]
+        course_id = item["course_id"]
+        view_num = item["view_num"]
+        if error is not None or probe is None:
+            print(f"[失败] {tag} {label}：{error}", file=sys.stderr)
             failures += 1
             continue
 
-        by_view = {view["viewNum"]: view for view in available}
-        if requested_views is None:
-            selected = list(available)
-        else:
-            missing = [num for num in requested_views if num not in by_view]
-            if missing:
-                available_text = ", ".join(str(num) for num in sorted(by_view)) or "无"
-                print(
-                    f"[失败] {tag}：没有视角 {missing}；这条录像可用视角：{available_text}。",
-                    file=sys.stderr,
-                )
-                failures += len(missing)
-            selected = [by_view[num] for num in requested_views if num in by_view]
-        if not selected:
-            continue
-
-        for view in selected:
-            view_num = view["viewNum"]
-            label = f"视角{view_num}/{view_label(view_num)}"
-            try:
-                probe = probe_stream(view["url"])
-                target = build_output_path(args.out, record, view_num)
-                print(
-                    f"[{tag}] {subject} {start} · {label} · {human_size(probe.size)}"
-                )
-                if not probe.accepts_ranges:
+        if target.exists():
+            if target.is_dir():
+                print(f"[失败] {tag} {label}：目标路径是目录：{target}", file=sys.stderr)
+                failures += 1
+                continue
+            if not args.force:
+                actual = target.stat().st_size
+                if probe.size is not None and actual != probe.size:
                     print(
-                        "  提示：服务器没有确认支持 Range；可以下载，但断点续传可能不可用。",
+                        f"[失败] {tag} {label}：目标文件已存在但大小不符（本地 "
+                        f"{human_size(actual)}，服务器 {human_size(probe.size)}），"
+                        "没有覆盖它。确认后可加 --force 重新下载。",
                         file=sys.stderr,
                     )
-                if args.dry_run:
-                    print(
-                        f"  dry-run：将保存到 {target}；"
-                        f"HTTP {probe.status}，{probe.content_type}，"
-                        f"Range={'支持' if probe.accepts_ranges else '未知'}。"
-                    )
+                    failures += 1
                     continue
-                download_via_ytdlp(
-                    view["url"], target, probe.size, force=args.force
+                print(f"已存在，跳过：{target}")
+                continue
+
+        if args.dry_run:
+            if probe.accepts_ranges and probe.size and probe.size > 0:
+                try:
+                    job = RangeDownloadJob(
+                        tag=tag,
+                        subject=subject,
+                        start_time=start,
+                        label=label,
+                        view_num=view_num,
+                        url=item["view"]["url"],
+                        target=target,
+                        size=probe.size,
+                        etag=probe.etag,
+                        last_modified=probe.last_modified,
+                        chunk_size=chunk_size,
+                        refresh_callback=None,
+                        print_lock=print_lock,
+                    )
+                    job.prepare(force=args.force, dry_run=True)
+                except SjtuError as exc:
+                    print(f"[失败] {tag} {label}：{exc}", file=sys.stderr)
+                    failures += 1
+                    continue
+                print(
+                    f"[{tag}] {subject} {start} · {label} · {human_size(probe.size)} · "
+                    f"将分 {len(job.pending)} 块 / 全局最多 {workers} 路并发"
                 )
-            except SjtuError as exc:
-                print(f"[失败] {tag} {label}：{exc}", file=sys.stderr)
+                if job.bytes_done:
+                    print(
+                        f"  dry-run：将保存到 {target}；已有 {human_size(job.bytes_done)} "
+                        f"可从现有 .part 续传。"
+                    )
+                else:
+                    print(f"  dry-run：将保存到 {target}；HTTP {probe.status}，{probe.content_type}。")
+            else:
+                print(f"[{tag}] {subject} {start} · {label} · {human_size(probe.size)}")
+                print(
+                    f"  dry-run：将保存到 {target}；HTTP {probe.status}，"
+                    f"{probe.content_type}，Range=不支持，将回退 yt-dlp 单连接。"
+                )
+            continue
+
+        if not probe.accepts_ranges or not probe.size or probe.size <= 0:
+            print(f"[{tag}] {subject} {start} · {label} · {human_size(probe.size)}")
+            print(
+                "  提示：服务器没有确认支持 Range 或没有返回文件大小；"
+                "回退到 yt-dlp 单连接下载。",
+                file=sys.stderr,
+            )
+            fallback_items.append((item, probe))
+            continue
+
+        def refresh_for(
+            course_id_value: int | None = course_id, wanted_view: int = view_num
+        ) -> str:
+            fresh_views = client.fetch_views(
+                course_id_value if course_id_value is not None else ""
+            )
+            for fresh_view in fresh_views:
+                if fresh_view["viewNum"] == wanted_view:
+                    return fresh_view["url"]
+            raise DownloadError(f"刷新直链时没有找到视角 {wanted_view}。")
+
+        try:
+            job = RangeDownloadJob(
+                tag=tag,
+                subject=subject,
+                start_time=start,
+                label=label,
+                view_num=view_num,
+                url=item["view"]["url"],
+                target=target,
+                size=probe.size,
+                etag=probe.etag,
+                last_modified=probe.last_modified,
+                chunk_size=chunk_size,
+                refresh_callback=refresh_for,
+                print_lock=print_lock,
+            )
+            job.prepare(force=args.force, dry_run=False)
+        except SjtuError as exc:
+            print(f"[失败] {tag} {label}：{exc}", file=sys.stderr)
+            failures += 1
+            continue
+
+        resumed = ""
+        if job.bytes_done:
+            resumed = f"（续传 {job.bytes_done * 100 / job.size:.1f}%）"
+        print(
+            f"[{tag}] {subject} {start} · {label} · {human_size(job.size)} · "
+            f"{len(job.pending)} 块 / 全局 {workers} 路并发{resumed}"
+        )
+        range_jobs.append(job)
+
+    if range_jobs:
+        stop_event = threading.Event()
+        run_concurrent_range_jobs(range_jobs, workers=workers, stop_event=stop_event)
+        for job in range_jobs:
+            if job.error is not None:
+                print(
+                    f"[失败] {job.tag} {job.label}：{job.error}",
+                    file=sys.stderr,
+                )
                 failures += 1
+                continue
+            try:
+                job.finalize()
+            except SjtuError as exc:
+                print(
+                    f"[失败] {job.tag} {job.label}：{exc}",
+                    file=sys.stderr,
+                )
+                failures += 1
+
+    # Non-Range responses are rare; yt-dlp handles them as a sequential fallback.
+    for item, probe in fallback_items:
+        try:
+            download_via_ytdlp(
+                item["view"]["url"],
+                item["target"],
+                probe.size,
+                force=args.force,
+            )
+        except SjtuError as exc:
+            print(
+                f"[失败] {item['tag']} {item['label']}：{exc}", file=sys.stderr
+            )
+            failures += 1
 
     if failures:
         print(f"本次有 {failures} 项失败。", file=sys.stderr)
         return 1
     print("全部完成。")
     return 0
+
+
+def _positive_int(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("必须是正整数") from exc
+    if number <= 0:
+        raise argparse.ArgumentTypeError("必须是正整数")
+    return number
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -896,6 +1779,24 @@ def build_parser() -> argparse.ArgumentParser:
         "--view",
         default="1",
         help="视角编号，默认 1（教师1）；可写 1,5 或 all；5 是 PPT",
+    )
+    download_parser.add_argument(
+        "--jobs",
+        type=_positive_int,
+        default=DEFAULT_JOBS,
+        help=(
+            f"全局并发连接数（默认 {DEFAULT_JOBS}）。所有录像和分片共享这个上限；"
+            "设为 1 即串行。"
+        ),
+    )
+    download_parser.add_argument(
+        "--chunk-mib",
+        type=_positive_int,
+        default=DEFAULT_CHUNK_SIZE // (1024 * 1024),
+        help=(
+            f"每个 Range 分片的大小，单位 MiB（默认 "
+            f"{DEFAULT_CHUNK_SIZE // (1024 * 1024)}）。仅影响支持 Range 的并发下载。"
+        ),
     )
     download_parser.add_argument(
         "--out",

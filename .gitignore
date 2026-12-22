@@ -15,6 +15,8 @@ __pycache__/
 # Downloaded media and incomplete downloads
 downloads/
 *.part
+*.part.state.json
+*.part.state.json.tmp
 *.ytdl
 
 # Editors and operating systems
