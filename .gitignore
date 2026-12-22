@@ -1,0 +1,24 @@
+# Local research scratch and virtual environments
+.research/
+.venv/
+venv/
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Credentials and local configuration
+.sjtudlp/
+.env
+.env.*
+
+# Downloaded media and incomplete downloads
+downloads/
+*.part
+*.ytdl
+
+# Editors and operating systems
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
