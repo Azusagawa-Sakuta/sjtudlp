@@ -5,7 +5,7 @@
 <a id="中文"></a>
 ## 中文
 
-把上海交通大学资源管理平台（`v.sjtu.edu.cn`）的课堂录像保存为 MP4 的小工具，以及一份对 `play-center` 下载链路的调研记录。
+把上海交通大学资源管理平台（`v.sjtu.edu.cn`）的课堂录像保存为 MP4、下载平台自带 AI 语音转写的小工具，以及一份对 `play-center` 下载链路的调研记录。
 
 > 仅用于下载**你有权访问**的课程录像，供个人学习使用。请遵守学校规定和课程版权要求，不要传播录像、签名直链或登录凭据。本项目不绕过登录或 DRM：它使用你浏览器中已有的有效登录态，调用网页自己使用的只读接口。
 
@@ -87,6 +87,32 @@ python sjtudlp.py download "<PLAY_CENTER_URL>" --pick latest --view all --dry-ru
 
 `--view` 的编号（来自网页前端）：`1=教师1`、`2=教师2`、`3=学生1`、`4=学生2`、`5=PPT`、`6=电子白板`、`7=合成通道`。不同录像可用的视角可能不同；`all` 只下载实际存在的视角。每个视角是一个独立 MP4，本工具不做拼接或转码。
 
+#### 4. 下载平台自带 AI 语音转写
+
+播放页右侧的“语音”标签来自平台的 AI 语音转写接口。`transcript` 子命令可以批量下载并导出为文本、SRT 和 JSON：
+
+```powershell
+# 最新一节的 AI 转写，默认是网页“语音”标签使用的优化版
+python sjtudlp.py transcript "<PLAY_CENTER_URL>" --pick latest
+
+# 批量下载 39 节并生成 transcripts/all.txt
+python sjtudlp.py transcript "<PLAY_CENTER_URL>" --pick all --combine --out transcripts
+
+# 请求未优化的原始转写（useOriginal=true），文件名带 _transcript_original
+python sjtudlp.py transcript "<PLAY_CENTER_URL>" --pick 1 --original
+```
+
+对应接口是 `POST /v1/course/ai/translate/detail`，请求体为 `{"courseId": <录像ID>, "useOriginal": false}`。默认 `useOriginal=false` 取得优化版（与网页显示一致），`--original` 则传 `true`。`--pick` 的编号规则与 `download` 相同。
+
+每节输出 4 个文件到 `<out>/<课程名>/`：
+
+- `<stamp>_<courseId>_transcript.txt`：纯文本，一段一行。
+- `<stamp>_<courseId>_transcript.timed.txt`：带 `[HH:MM:SS]` 起始时间。
+- `<stamp>_<courseId>_transcript.srt`：SRT 字幕。
+- `<stamp>_<courseId>_transcript.json`：结构化分段（`start_ms`、`end_ms`、`text`，接口返回了译文时还包括 `translations`）。
+
+`--original` 的文件名使用 `_transcript_original` 后缀，默认输出目录为 `transcripts/`。`--combine` 会把本次选中的转写按顺序写到 `<out>/all.txt`。转写由平台 AI 自动生成，可能有同音字/人名/数字错误，请作为参考并结合原视频核对。
+
 ### 并发下载
 
 默认 `--jobs 32` 是**全局**连接上限，不是每个文件 32 路。所有选中的录像/视角共用同一个线程池：
@@ -109,6 +135,10 @@ python sjtudlp.py download "<PLAY_CENTER_URL>" --pick latest --view all --dry-ru
 | `download ... --jwt-file 文件` | 指定包含 JWT 的文件 |
 | `download ... --out 目录` | 指定输出根目录 |
 | `download ... --force` | 忽略旧进度并重新下载，完成后覆盖目标文件 |
+| `transcript ... --pick ...` | 下载所选录像的内置 AI 语音转写 |
+| `transcript ... --original` | 请求未优化版本（`useOriginal=true`）；默认 `false` |
+| `transcript ... --out 目录` | 转写输出根目录（默认 `transcripts`） |
+| `transcript ... --combine` | 将本次选中转写合并到 `<out>/all.txt` |
 
 退出码：`0` 成功，`1` 的一般请求/下载错误，`2` 缺少 JWT、JWT 过期或被拒绝，`130` 用户中断。默认由内置的并发 Range 下载器完成；服务器不支持 Range 或没有返回文件大小时才回退 `yt-dlp` 单连接。程序下载完成后会核对服务器报告的总大小。
 
@@ -118,8 +148,10 @@ python sjtudlp.py download "<PLAY_CENTER_URL>" --pick latest --view all --dry-ru
 - 登录态 JWT 保存在 `sessionStorage` 的 `jy-application-resourcemanage-ui_STORAGE_KEY_JWT_TOKEN`；请求头名字是 `jwt-token`。未登录请求会被拒绝（HTTP 401/重定向到授权页）。
 - 录播列表：`GET /v1/subject_vod_list_new?page.pageIndex=1&page.pageSize=1000&teclIds=<教学班ID>&...`。
 - 录播详情：`GET /v1/course_vod_urls_new?courseId=<录像ID>`。
+- 内置 AI 语音转写：`POST /v1/course/ai/translate/detail`，请求体 `{"courseId": <录像ID>, "useOriginal": false}`；响应含 `afterAssemblyList`、`originalList`、`beforeAssemblyList` 及多语言翻译字段。
 - 示例链接解出教学班 `8333`，列表返回 39 条录像；每节课的详情返回教师（1）和 PPT（5）两个独立 MP4 直链。
 - 2026-12-23 经用户授权做全量并发测试：用 `--pick all --view 1 --jobs 32` 将 39 个教师视角下载到 `F:\sjtudlp-downloads\数学史\`，共 **39 个 MP4、33,378,319,754 字节（31.09 GiB）**，约 19 分 44 秒完成。39 个文件大小均与重新探测的服务器长度一致，MP4 `ftyp`/`mvhd` 可解析，结束后无 `.part`/状态文件残留。视频文件不包含在本仓库中，详见 [docs/research.md](docs/research.md) 的 4.1。
+- 同一天通过 `transcript` 对应接口成功下载了教学班 8333 的 **39/39 份内置 AI 转写**，`afterAssemblyList` 共 6,156 段、434,522 个源语言文字字符；输出保存在仓库外的 `F:\sjtudlp-transcripts\official\`，未提交。
 - 直链里的 `key` 是临时签名，不应缓存、提交或分享；工具每次运行都会重新请求详情接口获取新直链。
 
 ### 测试
@@ -128,7 +160,7 @@ python sjtudlp.py download "<PLAY_CENTER_URL>" --pick latest --view all --dry-ru
 python -m unittest discover -s tests -v
 ```
 
-测试完全离线（25 项），覆盖示例链接解密、JWT 检查、序号/视角解析、分页与排序、响应过滤、文件名和敏感信息脱敏，以及本地 Range 服务上的并发、旧 `.part` 续传、状态恢复、瞬态错误重试、直链刷新、API 限流退避等行为。
+测试完全离线（34 项），覆盖示例链接解密、JWT 检查、序号/视角解析、分页与排序、响应过滤、文件名和敏感信息脱敏，本地 Range 服务上的并发、旧 `.part` 续传、状态恢复、瞬态错误重试、直链刷新、API 限流退避，以及内置转写的规范化、回退选择、四种格式渲染和 CLI 输出。
 
 ### 文件
 
@@ -136,6 +168,7 @@ python -m unittest discover -s tests -v
 - [requirements.txt](requirements.txt)：Python 依赖
 - [tests/test_sjtudlp.py](tests/test_sjtudlp.py)：离线单元测试
 - [tests/test_concurrency.py](tests/test_concurrency.py)：并发下载与恢复测试（本地 Range HTTP 服务）
+- [tests/test_transcript.py](tests/test_transcript.py)：内置 AI 转写下载、规范化与导出测试
 - [docs/research.md](docs/research.md)：调研记录
 - [LICENSE](LICENSE)：MIT License
 
@@ -145,13 +178,14 @@ python -m unittest discover -s tests -v
 - 需要有效的视频 JWT 和对应的课程访问权限；不提供登录、验证码或权限绕过。
 - SJTU 前端或 API 更新后，解密参数、字段名或 `viewNum` 含义可能变化，需要按 [docs/research.md](docs/research.md) 的方法重新核对。
 - 仅下载原始 MP4，不做转码或视角合成；并发上限由 `--jobs` 控制，实际速度取决于网络和 SJTU CDN。
+- 内置 AI 转写不是人工校对稿；接口还返回 `sensitiveWords` 等字段，本工具的导出只保留时间、源语言文本和可用的翻译字段。若某节尚未生成转写，`transcript` 会对该节报错并继续处理其他选中项。
 
 ---
 
 <a id="english"></a>
 ## English
 
-A small command-line tool for saving classroom recordings from Shanghai Jiao Tong University's Resource Management platform (`v.sjtu.edu.cn`) as MP4, together with research notes on the `play-center` delivery flow.
+A small command-line tool for saving classroom recordings from Shanghai Jiao Tong University's Resource Management platform (`v.sjtu.edu.cn`) as MP4 and downloading the platform's built-in AI speech transcripts, together with research notes on the `play-center` delivery flow.
 
 > Use this only to download recordings you are **authorized to access**, and only for personal study. Follow your institution's rules and course copyright requirements. Do not redistribute recordings, signed media URLs, or login credentials. This project does not bypass authentication or DRM: it uses a valid session you already have and calls the same read-only APIs as the web frontend.
 
@@ -233,6 +267,32 @@ python sjtudlp.py download "<PLAY_CENTER_URL>" --pick latest --view all --dry-ru
 
 View numbers come from the web frontend: `1=教师1 (Teacher 1)`, `2=教师2`, `3=学生1`, `4=学生2`, `5=PPT`, `6=电子白板 (Whiteboard)`, `7=合成通道 (Composite)`. Available views may differ between recordings; `all` downloads only views that actually exist. Each view is a separate MP4; this tool does not merge views or transcode.
 
+#### 4. Download the built-in AI transcript
+
+The “语音” tab on the playback page is powered by the platform's AI speech transcript API. The `transcript` subcommand downloads it and exports plain text, SRT subtitles, and JSON:
+
+```powershell
+# Latest recording, using the optimized variant shown on the playback page
+python sjtudlp.py transcript "<PLAY_CENTER_URL>" --pick latest
+
+# All 39 recordings, plus transcripts/all.txt
+python sjtudlp.py transcript "<PLAY_CENTER_URL>" --pick all --combine --out transcripts
+
+# Request the unoptimized source transcript (useOriginal=true)
+python sjtudlp.py transcript "<PLAY_CENTER_URL>" --pick 1 --original
+```
+
+The endpoint is `POST /v1/course/ai/translate/detail` with JSON body `{"courseId": <RECORDING_ID>, "useOriginal": false}`. The default `useOriginal=false` returns the optimized variant that matches the page; `--original` sends `true`. `--pick` follows the same numbering rules as `download`.
+
+Each recording produces four files under `<out>/<course>/`:
+
+- `<stamp>_<courseId>_transcript.txt`: plain source-language text, one segment per line.
+- `<stamp>_<courseId>_transcript.timed.txt`: the same text with `[HH:MM:SS]` start times.
+- `<stamp>_<courseId>_transcript.srt`: SRT subtitles.
+- `<stamp>_<courseId>_transcript.json`: structured segments (`start_ms`, `end_ms`, `text`, and `translations` when returned by the API).
+
+With `--original`, filenames use the `_transcript_original` suffix instead. The default output root is `transcripts/`. `--combine` writes this run's successful transcripts in order to `<out>/all.txt`. The transcript is generated by the platform's AI and can contain homophone, name, or number errors; treat it as a reference and check the recording when accuracy matters.
+
 ### Concurrent downloads
 
 `--jobs 32` (the default) is a **global** connection limit shared by every selected recording and view, not a per-file limit.
@@ -255,6 +315,10 @@ View numbers come from the web frontend: `1=教师1 (Teacher 1)`, `2=教师2`, `
 | `download ... --jwt-file FILE` | Read the JWT from FILE |
 | `download ... --out DIR` | Set the output root directory |
 | `download ... --force` | Ignore old progress and overwrite an existing final file when complete |
+| `transcript ... --pick ...` | Download the built-in AI transcript for selected recordings |
+| `transcript ... --original` | Request the unoptimized variant (`useOriginal=true`; default `false`) |
+| `transcript ... --out DIR` | Transcript output root (default `transcripts`) |
+| `transcript ... --combine` | Merge this run's selected transcripts into `<out>/all.txt` |
 
 Exit codes: `0` success; `1` general request/download error; `2` missing, expired, or rejected JWT; `130` interrupted by the user. The built-in concurrent Range downloader is the default. It falls back to a single yt-dlp connection only when Range is unsupported or the server returns no file size. The final file size is checked against the server-reported size.
 
@@ -264,8 +328,10 @@ Exit codes: `0` success; `1` general request/download error; `2` missing, expire
 - The login JWT is stored in `sessionStorage` under `jy-application-resourcemanage-ui_STORAGE_KEY_JWT_TOKEN` and sent as the `jwt-token` header. Unauthenticated API requests are rejected (HTTP 401 or a redirect to the authorization page).
 - Recording list: `GET /v1/subject_vod_list_new?page.pageIndex=1&page.pageSize=1000&teclIds=<TEACHING_CLASS_ID>&...`.
 - Recording detail: `GET /v1/course_vod_urls_new?courseId=<RECORDING_ID>`.
+- Built-in AI transcript: `POST /v1/course/ai/translate/detail` with `{"courseId": <RECORDING_ID>, "useOriginal": false}`. The response contains `afterAssemblyList`, `originalList`, `beforeAssemblyList`, and multilingual translation fields.
 - The sample link decodes to teaching class `8333`, whose list contains 39 recordings. Each recording's detail response contains two separate MP4 views: teacher (`viewNum=1`) and slides (`viewNum=5`).
 - On 2026-12-23, with explicit user authorization, a full concurrent test ran `--pick all --view 1 --jobs 32` and downloaded all 39 teacher views to `F:\sjtudlp-downloads\数学史\`: **39 MP4 files, 33,378,319,754 bytes (31.09 GiB)**, in 19m44s. All 39 sizes matched freshly probed server lengths, all had parseable MP4 `ftyp`/`mvhd` structures, and no `.part` or state files remained. The videos are not included in this repository. See section 4.1 of [docs/research.md](docs/research.md) for details.
+- The same day, the endpoint behind `transcript` returned **39/39 built-in AI transcripts** for teaching class 8333: 6,156 `afterAssemblyList` segments and 434,522 source-language characters. The files were saved outside the repository under `F:\sjtudlp-transcripts\official\`.
 - The `key` in a direct URL is a time-limited signature. Do not cache, commit, or share it. The tool fetches fresh detail URLs on every run.
 
 ### Tests
@@ -274,7 +340,7 @@ Exit codes: `0` success; `1` general request/download error; `2` missing, expire
 python -m unittest discover -s tests -v
 ```
 
-The 25 offline tests cover share-link decoding, JWT checks, selection parsing, pagination/sorting, response validation, filename safety and redaction, plus a local Range HTTP server for concurrency, legacy `.part` prefix reuse, saved-state resume, transient-error retries, signed-URL refresh, and API throttling/backoff.
+The 34 offline tests cover share-link decoding, JWT checks, selection parsing, pagination/sorting, response validation, filename safety and redaction, a local Range HTTP server for concurrency, legacy `.part` prefix reuse, saved-state resume, transient-error retries, signed-URL refresh, API throttling/backoff, and transcript normalization, fallback selection, four output formats, and CLI export behavior.
 
 ### Repository layout
 
@@ -282,6 +348,7 @@ The 25 offline tests cover share-link decoding, JWT checks, selection parsing, p
 - [requirements.txt](requirements.txt): Python dependencies
 - [tests/test_sjtudlp.py](tests/test_sjtudlp.py): offline unit tests
 - [tests/test_concurrency.py](tests/test_concurrency.py): concurrent download and recovery tests with a local Range server
+- [tests/test_transcript.py](tests/test_transcript.py): built-in AI transcript download, normalization, and export tests
 - [docs/research.md](docs/research.md): research notes (Chinese)
 - [LICENSE](LICENSE): MIT License
 
@@ -291,3 +358,4 @@ The 25 offline tests cover share-link decoding, JWT checks, selection parsing, p
 - Requires a valid video JWT with access to the corresponding course. It does not provide login automation, CAPTCHA solving, or permission bypasses.
 - If SJTU changes its frontend or APIs, the query encoding, field names, or `viewNum` meanings may change. Use [docs/research.md](docs/research.md) as a guide for re-checking them.
 - Downloads raw MP4 files only: no transcoding or view compositing. Concurrency is controlled by `--jobs`, and actual speed depends on your network and the SJTU CDN.
+- The built-in AI transcript is not a human-reviewed version. The API also returns fields such as `sensitiveWords`; this tool's exports keep only timing, source text, and available translations. If a recording has no generated transcript, `transcript` reports that item as failed and continues with the rest.

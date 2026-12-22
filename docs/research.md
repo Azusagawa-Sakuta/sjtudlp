@@ -106,7 +106,7 @@ jwt-token: <JWT>
 
 ## 3. 实际使用的数据 API
 
-下面的路径都相对于 `https://v.sjtu.edu.cn/jy-application-resourcemanage`，均为带登录态的只读 `GET`。
+下面的路径都相对于 `https://v.sjtu.edu.cn/jy-application-resourcemanage`，都需要带登录态。录播数据主要用只读 `GET`；内置转写使用 `POST` 传 `courseId` 取回数据，同样只是读取，不修改服务端业务数据。
 
 ### 3.1 录像列表
 
@@ -172,6 +172,30 @@ GET /v1/course_vod_urls_new?courseId=<录像 id>
 
 在页面播放时不同视角可能显示在不同播放区。详情 API 对同一节课返回多个独立 MP4；本工具把它们作为独立文件下载，不把两个画面合成一个视频。
 
+### 3.3 内置 AI 语音转写（`transcript`）
+
+播放页右侧标签有“节次 / 概要 / 语音 / 互动”，其中 **“语音”** 是平台自己的 AI 语音识别结果（页面上方标注“本字幕由 AI 生成，仅供参考”）。对应接口为：
+
+```
+POST /v1/course/ai/translate/detail
+Content-Type: application/json;charset=utf-8
+
+{"courseId": 137179, "useOriginal": false}
+```
+
+前端懒加载 chunk（`6092` / `4618` 旧版及播放页对应 chunk）中，语音面板通过模块 `96885` 的 `fe(courseId, !aiOptimizeFlag)` 调用这个接口（`fe` 即 `translate/detail`）。`useOriginal=false` 是优化后的转写，与 Edge “语音”标签显示的内容一致；`useOriginal=true` 返回未优化版本，两版的段数和个别文字会略有差别（示例 `137179`：`originalList` 分别为 1621 与 1656 条，`afterAssemblyList` 分别为 271 与 276 条）。
+
+响应 `data` 的主要字段：
+
+| 字段 | 含义 |
+| --- | --- |
+| `afterAssemblyList[]` | 聚合后的段落；每项有 `bg`（开始毫秒）、`ed`（结束毫秒）、`res`（源语言识别文本）以及 `en/es/fr/ra/ru/zh` 翻译字段 |
+| `originalList[]` | 更细粒度的原始识别句段；字段同上，部分段带 `docId` |
+| `beforeAssemblyList[]` | 聚合前的句段列表 |
+| `sensitiveWords[]` | 服务端标出的敏感词；本工具导出时不保存 |
+
+`transcript` 子命令的归一化规则：按 `afterAssemblyList` → `originalList` → `beforeAssemblyList` 的顺序取第一个包含有效文本的列表；每条保留 `start_ms`、`end_ms`、`text`（源语言 `res`），以及存在且非空的翻译字段 `translations`。默认发 `useOriginal=false`，`--original` 发 `true`。默认输出 `<out>/<课程名>/<stamp>_<courseId>_transcript.{txt,timed.txt,srt,json}`（原始版将后缀改为 `_transcript_original`），`--combine` 按选中顺序写 `<out>/all.txt`。
+
 ## 4. 实测结果
 
 初始验证环境：2026-12-22，Windows，已登录的 Microsoft Edge 会话（仅读取当前页面对应的 `v.sjtu.edu.cn` sessionStorage），Python 3.11，`yt-dlp 2026.12.12`。初始阶段只发 Range 头部/读取首 1 MiB，未下载完整视频；随后用户明确授权做全量下载测试，结果见 4.1。
@@ -218,6 +242,21 @@ python sjtudlp.py download "<示例链接>" --pick all --view 1 --jobs 32 --out 
 1. **Windows 预分配耗时**：第一版对每个 `.part` 直接 `truncate(800 MiB)`，在 NTFS 上同步填零，每个文件约需 10–30 秒，且由于 `prepare` 串行，开始下载 32 路前会先卡近 20 分钟。修复为 `FSCTL_SET_SPARSE` + 原生 `SetFilePointerEx/SetEndOfFile` 后，新 800 MiB `.part` 的创建/扩展约 0.016 秒、初始实际分配 0 字节；并发写入完成后才占盘。已下载的 109 MB 前缀与之前写入的状态不受影响并继续复用。
 2. **详情 API 限流**：并发发 16 个详情请求时收到业务 `status=500：请求过于频繁，请稍后再试`。改为 3 路、0.12 秒起间隔的客户端节流并带指数退避；全量运行日志中没有失败分片。下载连接仍为 32 路 Range 并发，不受 API 节流影响。
 
+### 4.2 内置 AI 转写的全量下载验证
+
+2026-12-23 在 Edge 的“语音”标签确认平台自带转写后，用 `useOriginal=false` 对教学班 8333 的 39 条录像逐节调用 `POST /v1/course/ai/translate/detail`：
+
+| 检查 | 结果 |
+| --- | --- |
+| 覆盖 | 39/39 条录像均返回非空转写；39 个原始 JSON、39 个纯文本、39 个时间文本、39 个 SRT |
+| 聚合段落 | `afterAssemblyList` 合计 6,156 段 |
+| 源语言文字量 | `res` 合计 434,522 字符（单节约 6,117–15,678 字符） |
+| 时间范围 | 每节 `bg`/`ed` 为毫秒，段落递增；第一节优化版约 00:00:18–55:05（`bg=17690` 到 `ed=3305430`） |
+| 接口验证 | `transcript` 子命令实网取回 `courseId=291838` 的优化版文本与预先下载的官方转写逐字节一致；`--original` 对 `137179` 取回 276 段原始版 |
+| 额外字段 | 原始响应还包含 `en/es/fr/ra/ru/zh` 翻译和 `sensitiveWords`；CLI 的 JSON 仅保留时间、源语言与有效翻译，不保存敏感词列表 |
+
+作为交叉检查，另外用本地开源 FunASR SenseVoiceSmall + FSMN-VAD（RTX 4060 Laptop 8GB，`funasr 1.4.30`）从已下载 MP4 的音轨做了独立转写：39/39、共 34.58 小时音频、8,185 句、435,556 字符，纯 GPU 识别共 961.4 秒（约 129.5 倍实时）。去掉标点空白后与平台转写的平均字符序列相似度约 0.876，说明两者内容大体一致但都存在同音字/专名误识，均只能作为 AI 参考稿。这两套转写保存在仓库外的 `F:\sjtudlp-transcripts\`，不包含在本仓库中。
+
 ## 5. 并发下载实现
 
 `yt-dlp` 对单一 HTTP 文件仍是一条连接（`--concurrent-fragments` 只对 DASH/HLS 等分片格式有效），所以 0.2.0 起默认改用内置的 Range 并发下载器，`yt-dlp` 只作为服务器不支持 Range/不返回大小时的顺序回退。实现要点：
@@ -255,6 +294,7 @@ python sjtudlp.py download "<示例链接>" --pick all --view 1 --jobs 32 --out 
 - **仅覆盖已实测的资源管理点播路径**：`v.sjtu.edu.cn/jy-application-resourcemanage` 的录播。直播走 `v1/vod_live`、`v1/course_vod_videoinfos` 等另一组接口（可在上游 helper 中看到），本仓库未实现也未实测。
 - **Canvas 集成入口**：页面代码/上游项目显示 Canvas LTI 启动后会通过 `/lms/launch-context` 等把 Canvas 课程映射到教学班 ID；本次只从分享链接解出 `teclId`，未实现这条自动发现链路。
 - **播放类型**：本次两个样本的详情接口均返回 `https://live.sjtu.edu.cn/...mp4?key=...`，但若 SJTU 以后切到 HLS/DASH 或改变字段名，当前逻辑会需要更新；届时可考虑 ffmpeg，并查看前端 bundle / 上游项目的新实现。
+- **内置 AI 转写**：接口/字段或 `useOriginal` 行为可能变化；转写本身是 AI 生成、未经人工校对，且并非每节课都一定有可用结果。`transcript` 在没有文本时会报错并继续处理其他选中项。
 - 前端 bundle 的文件 hash（如 `index.66e600fd.js`、`1154.e826378b.js`）可能随发布变化；找模块时可先看入口 HTML 中引用的新文件名，再按代码片段搜索。
 
 ## 9. 复现调研的方法（不依赖本仓库脚本）
@@ -263,3 +303,4 @@ python sjtudlp.py download "<示例链接>" --pick all --view 1 --jobs 32 --out 
 2. 开发者工具 Network 过滤 `subject_vod_list_new` 和 `course_vod_urls_new`，分别查看请求头/参数/响应。列表里的 `id` 填到详情的 `courseId`。
 3. 复制详情响应 `courseVodViewList[0].url`，在 Network 或命令行只发 `Range: bytes=0-0`，观察 206、`video/mp4`、`Content-Range`。
 4. 用 `yt-dlp "<该直链>" -o "test.%(ext)s"` 下载；若只想小流量验证，可在 yt-dlp 的请求头里加 `Range: bytes=0-1048575`（本次用 Python API 的 `http_headers` 测过），或直接使用本仓库 `--dry-run`。要复现并发方案，直接用本仓库的 `download` 子命令即可。
+5. 要确认内置转写，在播放页点击右侧“语音”标签，在 Network 里过滤 `translate/detail`，查看 POST 请求体 `{"courseId": <录像ID>, "useOriginal": false}` 和响应中的 `afterAssemblyList[].res` / `bg` / `ed`。也可以直接运行本仓库的 `transcript` 子命令导出为文本和 SRT。
